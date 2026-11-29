@@ -913,10 +913,11 @@ class PublisherBatchDownloader:
         profile_path = _resolve_profile_dir(self.config, profile_dir)
         profile_path.mkdir(parents=True, exist_ok=True)
         # Overlay a per-launch proxy without mutating the shared config object.
-        config = dict(self.config)
+        from .browser_policy import request_config
+        config = request_config(dict(self.config))
         if proxy:
             config["browser_static_proxy"] = proxy
-        if getattr(self, "require_interactive_browser", False):
+        if getattr(self, "require_interactive_browser", False) and config.get("browser_mode") not in ("auto", "headless"):
             # This flow drives a manual SSO/2FA login, which a headless browser
             # cannot complete. The institutional downloader this replaced was
             # always visible, so keep it that way regardless of the config.
@@ -1147,6 +1148,10 @@ class PublisherBatchDownloader:
         return self._complete_login_from_current_page(page, result)
 
     def _complete_login_from_current_page(self, page: Any, result: DownloadResult) -> bool:
+        if getattr(self, "config", {}).get("browser_mode") in ("auto", "headless"):
+            result.state = "login_required"
+            result.reason = "login_required: authenticate with scansci_pdf_login, then retry"
+            return False
         result.state = "sso_required"
         self._event(result, "sso_start", page.url)
         self._dismiss_cookie_banners(page, result)
@@ -2815,6 +2820,10 @@ class PublisherBatchDownloader:
         return doi_lower in lower_url or doi_lower.replace("/", "%2f") in lower_url
 
     def _wait_for_challenge(self, page: Any, result: DownloadResult, *, deadline: float | None = None) -> bool:
+        if getattr(self, "config", {}).get("browser_mode") in ("auto", "headless") and self._is_challenge_page(page):
+            result.state = "login_required"
+            result.reason = "login_required: interactive verification is required"
+            return False
         wait_interval_sec = 5
         if deadline is None:
             max_checks = max(8, int(max(self.login_timeout_sec, wait_interval_sec) / wait_interval_sec))

@@ -212,6 +212,10 @@ def close_shared_browser(config: dict[str, Any] | None = None) -> None:
 
 def _get_shared_browser(config: dict[str, Any] | None = None):
     """Get or create a browser for the current thread. Returns (browser, context)."""
+    from .browser_policy import browser_identity, request_config
+
+    config = request_config(config or {})
+    identity = browser_identity(config)
     browser = getattr(_tls, "browser", None)
     context = getattr(_tls, "context", None)
     if browser is not None:
@@ -221,7 +225,7 @@ def _get_shared_browser(config: dict[str, Any] | None = None):
             connected = browser.is_connected()
         except Exception:
             connected = False
-        if connected:
+        if connected and getattr(_tls, "identity", identity) == identity:
             return browser, context
         # Full teardown: browser.close() also stops the Playwright driver and
         # its asyncio loop. A half-alive driver would otherwise break the
@@ -283,6 +287,7 @@ def _get_shared_browser(config: dict[str, Any] | None = None):
     except RuntimeError:
         _tls.owned_loop = None
     _tls.browser = browser
+    _tls.identity = identity
     _tls.context = context
     logger.info(f"browser_engine: browser ready for thread {_threading.current_thread().name}")
     return browser, context
@@ -302,6 +307,8 @@ def get_persistent_context(
     This is the recommended approach for publisher sessions that need
     stable identity across multiple download runs.
     """
+    from .browser_policy import request_config
+    config = request_config(config or {})
     if not _check_browser_backend(config):
         raise RuntimeError(
             "no browser backend available. Run: pip install patchright "
@@ -608,12 +615,52 @@ def download_pdf_via_browser(
     4. Download button click
     """
     page = None
+
+    def publish(data: bytes) -> bool:
+        import os
+        import tempfile
+        from .pdf_utils import is_pdf_file
+
+        if not data.startswith(b"%PDF-") or len(data) <= 5000:
+            return False
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, name = tempfile.mkstemp(dir=output_path.parent, suffix=".part")
+        temporary = Path(name)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+            if not is_pdf_file(temporary):
+                return False
+            import fitz
+            try:
+                with fitz.open(temporary) as document:
+                    if document.page_count < 1:
+                        return False
+            except Exception:
+                return False
+            os.replace(temporary, output_path)
+            return True
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    downloads = []
+
+    def publish_downloads() -> bool:
+        for download in downloads:
+            try:
+                path = download.path()
+                if path and publish(Path(path).read_bytes()):
+                    return True
+            except Exception:
+                continue
+        return False
     try:
         # Fragments (#view=FitH...) are never sent to servers but they break
         # .pdf suffix checks and _is_pdf_url — strip before anything else.
         pdf_url = str(pdf_url).split("#", 1)[0]
         _, context = _get_shared_browser(config)
         page = context.new_page()
+        page.on("download", lambda download: downloads.append(download))
 
         # Set up response listener for PDF captures
         captured_responses: list[dict] = []
@@ -639,8 +686,17 @@ def download_pdf_via_browser(
         except Exception:
             pass
 
-        page.goto(pdf_url, wait_until="domcontentloaded", timeout=int(timeout * 1000))
-        time.sleep(3)
+        try:
+            response = page.goto(pdf_url, wait_until="domcontentloaded", timeout=int(timeout * 1000))
+            if response is not None and response.status == 429:
+                logger.info("browser_engine: rate limited; leaving retry to the task scheduler")
+                return False
+        except Exception as exc:
+            if "ERR_ABORTED" not in str(exc) and "Download is starting" not in str(exc):
+                raise
+        page.wait_for_timeout(min(1000, int(timeout * 1000)))
+        if publish_downloads():
+            return True
 
         # Check for anti-bot challenges
         html = ""
@@ -667,9 +723,7 @@ def download_pdf_via_browser(
             data = resp.get("dataBase64", "")
             if data:
                 pdf_bytes = base64.b64decode(data)
-                if pdf_bytes[:5] == b"%PDF-" and len(pdf_bytes) > 5000:
-                    output_path.parent.mkdir(parents=True, exist_ok=True)
-                    output_path.write_bytes(pdf_bytes)
+                if publish(pdf_bytes):
                     logger.info(f"browser_engine: downloaded {len(pdf_bytes)} bytes via network capture")
                     return True
 
@@ -725,9 +779,7 @@ def download_pdf_via_browser(
                 if isinstance(pdf_b64, str) and pdf_b64.startswith("data:"):
                     header, data = pdf_b64.split(",", 1)
                     pdf_bytes = base64.b64decode(data)
-                    if pdf_bytes[:5] == b"%PDF-" and len(pdf_bytes) > 5000:
-                        output_path.parent.mkdir(parents=True, exist_ok=True)
-                        output_path.write_bytes(pdf_bytes)
+                    if publish(pdf_bytes):
                         logger.info(f"browser_engine: downloaded {len(pdf_bytes)} bytes via in-browser fetch")
                         return True
                     else:
@@ -793,9 +845,7 @@ def download_pdf_via_browser(
                         if isinstance(pdf_b64, str) and pdf_b64.startswith("data:"):
                             header, data = pdf_b64.split(",", 1)
                             pdf_bytes = base64.b64decode(data)
-                            if pdf_bytes[:5] == b"%PDF-" and len(pdf_bytes) > 5000:
-                                output_path.parent.mkdir(parents=True, exist_ok=True)
-                                output_path.write_bytes(pdf_bytes)
+                            if publish(pdf_bytes):
                                 logger.info(f"browser_engine: downloaded {len(pdf_bytes)} bytes via PDF link fetch")
                                 return True
                     except Exception as e:
@@ -817,7 +867,13 @@ def download_pdf_via_browser(
             """)
             if clicked:
                 logger.info("browser_engine: clicked download button, waiting...")
-                time.sleep(5)
+                for _ in range(max(1, min(50, int(timeout * 10)))):
+                    page.wait_for_timeout(100)
+                    if publish_downloads():
+                        return True
+                    for response in captured_responses:
+                        if publish(base64.b64decode(response.get("dataBase64", ""))):
+                            return True
         except Exception as e:
             logger.info(f"browser_engine: click error: {e}")
 

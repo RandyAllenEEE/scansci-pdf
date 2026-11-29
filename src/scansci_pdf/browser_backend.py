@@ -649,6 +649,8 @@ def launch(
 
     ``humanize`` is supported by Camoufox and ignored on patchright.
     """
+    if not headless and (config or {}).get("browser_mode") in ("auto", "headless"):
+        raise RuntimeError("login_required: call scansci_pdf_login for interactive authentication")
     backend = resolve_backend(config)
     if backend == BACKEND_EGO_LITE:
         return _launch_ego_lite(
@@ -680,6 +682,8 @@ def launch_persistent_context(
 
     Same contract as ``playwright.chromium.launch_persistent_context()``.
     """
+    if not headless and (config or {}).get("browser_mode") in ("auto", "headless"):
+        raise RuntimeError("login_required: call scansci_pdf_login for interactive authentication")
     backend = resolve_backend(config)
     if backend == BACKEND_EGO_LITE:
         return _launch_ego_lite_persistent(

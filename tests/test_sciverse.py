@@ -843,6 +843,7 @@ def test_config_reports_sciverse_configured(monkeypatch):
     from scansci_pdf import server
 
     monkeypatch.setattr(server, "load_config", lambda: _config())
+    monkeypatch.setattr(server, "read_saved_config", lambda: _config())
     monkeypatch.setattr(
         server,
         "scansci_pdf_config_get",

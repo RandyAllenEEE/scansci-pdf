@@ -1,0 +1,12 @@
+{
+  "name": "scansci-pdf",
+  "interface": {"displayName": "ScanSci PDF"},
+  "plugins": [
+    {
+      "name": "scansci-pdf",
+      "source": {"source": "local", "path": "./"},
+      "policy": {"installation": "AVAILABLE", "authentication": "ON_INSTALL"},
+      "category": "Science"
+    }
+  ]
+}

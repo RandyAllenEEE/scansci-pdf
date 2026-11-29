@@ -1,4 +1,13 @@
 <div align="center">
+
+## RandyAllenEEE 维护分支
+
+上游为 [Rimagination/scansci-pdf](https://github.com/Rimagination/scansci-pdf)，本分支基于提交 `7c46b33`，沿用 MIT 许可证和原作者署名。版本 1.22.0 增加任务级浏览器模式、跨项目输出目录处理、可靠配置保存与 Codex Git 订阅。
+
+在 Codex 中订阅 `RandyAllenEEE/scansci-pdf` 市场并安装 `scansci-pdf@scansci-pdf`。启动器从安装包准备私有依赖环境，配置和会话保存在固定用户数据目录。后台模式需要交互时，由技能提示并启动登录。论文默认放到本次对话工作目录的 `papers`。
+
+升级与测试记录见 [本分支验收记录](docs/VALIDATION.md)。首次安装也可在仓库根目录运行 `python scripts/run_scansci.py --prepare` 预先准备运行环境。
+
   <img src="./assets/brand/scansci-pdf-icon.png" alt="ScanSci PDF" width="96" />
   <h1>ScanSci PDF</h1>
 

@@ -20,6 +20,8 @@ from .resolver import batch_resolve
 from .search import search_papers_v2 as search_papers
 from .sources import batch_download, download
 from .tor import check_tor_circuit, get_tor_proxy
+from .browser_policy import request_config
+from .config import DEFAULT_CONFIG, read_saved_config
 
 mcp_app = FastMCP(
     name="scansci-pdf",
@@ -48,9 +50,11 @@ def scansci_pdf_download(
     strategy: str | None = None,
     download_si: bool = False,
     markdown: bool = False,
+    browser_mode: str | None = None,
 ) -> str:
     """Download one paper by DOI/arXiv ID (13+ source racing; strategy override; download_si and markdown optional — PDF stays the default deliverable)."""
-    result = download(identifier, output_dir, scihub_enabled=scihub_enabled, use_tor=use_tor, use_vpnsci=use_vpnsci, bibtex=bibtex, strategy=strategy)
+    task_config = request_config(load_config(), browser_mode)
+    result = download(identifier, output_dir, scihub_enabled=scihub_enabled, use_tor=use_tor, use_vpnsci=use_vpnsci, bibtex=bibtex, strategy=strategy, config=task_config)
 
     # Add actionable hints for agents when download fails
     if not result.get("success"):
@@ -126,7 +130,7 @@ def scansci_pdf_download(
             out_dir = str(_P(result["file"]).parent) if result.get("file") else (output_dir or "")
             if out_dir:
                 result["supplementary"] = fetch_supplementary(
-                    result.get("doi", identifier), out_dir, load_config()
+                    result.get("doi", identifier), out_dir, task_config
                 )
         except Exception as exc:
             result["supplementary_error"] = str(exc)
@@ -142,6 +146,9 @@ def scansci_pdf_download(
         except Exception as exc:
             result["markdown_error"] = str(exc)
 
+    requests = _login_requests([result], task_config)
+    if requests:
+        result["login_requests"] = requests
     return json.dumps(result, ensure_ascii=False)
 
 
@@ -220,6 +227,32 @@ def _merge_lane_results(raw: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return list(merged.values()) + unrecognized
 
 
+def _login_requests(results: list[dict[str, Any]], config: dict[str, Any]) -> list[dict[str, Any]]:
+    """Group failed papers that need one explicit login by publisher."""
+    from .publisher_profiles import infer_publisher_profile
+
+    groups: dict[str, dict[str, Any]] = {}
+    for row in results:
+        if row.get("success"):
+            continue
+        evidence = [row, *row.get("source_failures", [])]
+        interactive = any(
+            item.get("action") == "login_required"
+            or item.get("error_type") in ("paywall", "cloudflare_blocked")
+            or "login_required" in str(item.get("reason") or item.get("error") or "")
+            for item in evidence if isinstance(item, dict)
+        )
+        identifier = str(row.get("doi") or row.get("identifier") or "")
+        if not interactive or not identifier:
+            continue
+        profile = infer_publisher_profile(identifier)
+        group = profile.name if profile else identifier
+        if group not in groups:
+            groups[group] = {"publisher": group, "identifiers": [], "login_arguments": {"kind": "publisher", "identifier": identifier}}
+        groups[group]["identifiers"].append(identifier)
+    return list(groups.values())
+
+
 def _batch_download_impl(
     identifiers: list[str],
     output_dir: str | None = None,
@@ -230,6 +263,7 @@ def _batch_download_impl(
     resume: bool = True,
     lanes: bool | None = None,
     ctx: Any = None,
+    browser_mode: str | None = None,
 ) -> str:
     """Download multiple papers by DOI or arXiv ID.
 
@@ -261,7 +295,9 @@ def _batch_download_impl(
             except Exception:
                 pass
 
-    cfg = load_config()
+    cfg = request_config(load_config(), browser_mode)
+    if scihub_enabled is not None:
+        cfg["scihub_enabled"] = scihub_enabled
     use_lanes = (
         (lanes if lanes is not None else bool(cfg.get("batch_default_lanes", True)))
         and len(identifiers) >= 3
@@ -277,15 +313,30 @@ def _batch_download_impl(
         entries = [e for e in all_entries if e.identifier and not e.unresolved]
         dropped = [e for e in all_entries if e.unresolved or not e.identifier]
         allow_grey = (scihub_enabled is not False) and grey_allowed(cfg)
-        out_dir = output_dir or cfg.get("output_dir") or str(Path.cwd())
+        out_dir = str(Path(output_dir or cfg.get("output_dir") or Path.cwd()).resolve())
+        from .sources import _load_progress, _materialize_cached_result, _save_progress
+        import hashlib
+
+        batch_id = batch_id or hashlib.sha256("\n".join(sorted(identifiers)).encode()).hexdigest()[:12]
+        completed = {}
+        if resume:
+            for ident, row in _load_progress(batch_id).items():
+                cached = _materialize_cached_result(row, Path(out_dir), cfg)
+                if cached:
+                    completed[ident] = cached
+        pending = [e for e in entries if e.identifier not in completed]
         _log.info(f"Lane scheduling {len(entries)} items: pretriage -> fast HTTP -> grey -> institutional")
-        raw = run_lanes(entries, out_dir, config=cfg, allow_grey=allow_grey)
+        raw = run_lanes(pending, out_dir, config=cfg, allow_grey=allow_grey) if pending else []
+        raw += [completed[e.identifier] for e in entries if e.identifier in completed]
         raw += [
             {"doi": (e.raw or "")[:80], "success": False,
              "error": "unrecognized identifier (lane mode)"}
             for e in dropped
         ]
         rows = _merge_lane_results(raw)
+        for row in rows:
+            row.setdefault("strategy", cfg.get("download_strategy", "fastest"))
+            _save_progress(batch_id, str(row.get("doi") or row.get("identifier", "")), row)
         succeeded = sum(1 for r in rows if r.get("success"))
         summary = {
             "total": len(identifiers),
@@ -296,8 +347,10 @@ def _batch_download_impl(
             "results": rows,
             "failed_dois": [r.get("doi") or r.get("identifier", "")
                             for r in rows if not r.get("success")],
-            "batch_id": batch_id or "lanes",
+            "batch_id": batch_id,
             "mode": "lanes",
+            "skipped_completed": len(entries) - len(pending),
+            "login_requests": _login_requests(rows, cfg),
         }
         _write_download_results(rows, out_dir)
         return json.dumps(summary, ensure_ascii=False)
@@ -307,6 +360,7 @@ def _batch_download_impl(
         scihub_enabled=scihub_enabled, use_tor=use_tor, use_vpnsci=use_vpnsci,
         batch_id=batch_id, resume=resume,
         progress_callback=_progress_report,
+        config=cfg,
     )
 
     # Add agent hint if any paywall failures detected
@@ -320,6 +374,7 @@ def _batch_download_impl(
             "登录后关闭浏览器，然后重新批量下载。"
         )
 
+    result["login_requests"] = _login_requests(result.get("results", []), cfg)
     return json.dumps(result, ensure_ascii=False)
 
 
@@ -1443,6 +1498,10 @@ def scansci_pdf_import_bib(
     scihub_enabled: bool | None = None,
     use_tor: bool = False,
     ctx: Any = None,
+    browser_mode: str | None = None,
+    batch_id: str | None = None,
+    resume: bool = True,
+    lanes: bool | None = None,
 ) -> str:
     """Import DOIs from a .bib file and download all papers.
 
@@ -1461,18 +1520,8 @@ def scansci_pdf_import_bib(
 
     identifiers = [e["doi"] for e in entries]
 
-    def _bib_progress(current: int, total: int, identifier: str, result: dict[str, Any]) -> None:
-        ok = result.get("success", False)
-        src = result.get("source", "?")
-        status = "OK" if ok else "FAIL"
-        _log.info(f"   [{current}/{total}] {status} {src} {identifier}")
-        if ctx and hasattr(ctx, "report_progress"):
-            try:
-                ctx.report_progress(current, total)
-            except Exception:
-                pass
-
-    result = batch_download(identifiers, output_dir, scihub_enabled=scihub_enabled, use_tor=use_tor, progress_callback=_bib_progress)
+    result = json.loads(_batch_download_impl(identifiers, output_dir, scihub_enabled=scihub_enabled,
+        use_tor=use_tor, ctx=ctx, browser_mode=browser_mode, batch_id=batch_id, resume=resume, lanes=lanes))
     result["bib_entries"] = len(entries)
     result["bib_file"] = bib_file
     return json.dumps(result, ensure_ascii=False)
@@ -1569,7 +1618,7 @@ def scansci_pdf_vpnsci_login() -> str:
     Login happens in your browser - passwords never pass through this program.
     Only session cookies are saved. Run this before using use_vpnsci=true.
     """
-    config = load_config()
+    config = request_config(load_config(), "headed")
     if not config.get("vpnsci_enabled"):
         return json.dumps({"success": False, "error": "WebVPN not enabled. Run: scansci_pdf_config key=vpnsci_enabled value=true"})
 
@@ -1664,7 +1713,7 @@ def scansci_pdf_carsi_login(publisher: str | None = None) -> str:
     """
     from .sources.carsi import CARSIClient
 
-    config = load_config()
+    config = request_config(load_config(), "headed")
     if not config.get("carsi_enabled"):
         return json.dumps({"success": False, "error": "CARSI not enabled. Run: scansci_pdf_config(key='carsi_enabled', value='true')"})
 
@@ -1728,7 +1777,7 @@ def scansci_pdf_ezproxy_login() -> str:
     """
     from .sources.ezproxy import ezproxy_login, _validate_ezproxy_session
 
-    config = load_config()
+    config = request_config(load_config(), "headed")
     if not config.get("ezproxy_enabled"):
         return json.dumps({"success": False, "error": "EZProxy not enabled. Run: scansci_pdf_config key=ezproxy_enabled value=true"})
 
@@ -1823,6 +1872,10 @@ def scansci_pdf_resolve_and_download(
     use_vpnsci: bool = False,
     resolve_titles: bool = True,
     ctx: Any = None,
+    browser_mode: str | None = None,
+    batch_id: str | None = None,
+    resume: bool = True,
+    lanes: bool | None = None,
 ) -> str:
     """Parse paper list → fix DOI format → resolve missing DOIs by title search → batch download.
 
@@ -1876,24 +1929,13 @@ def scansci_pdf_resolve_and_download(
     # Download
     from .log import get_logger
     _log = get_logger()
-    def _resolve_progress(current: int, total: int, identifier: str, result: dict[str, Any]) -> None:
-        ok = result.get("success", False)
-        src = result.get("source", "?")
-        status = "OK" if ok else "FAIL"
-        _log.info(f"   [{current}/{total}] {status} {src} {identifier}")
-        if ctx and hasattr(ctx, "report_progress"):
-            try:
-                ctx.report_progress(current, total)
-            except Exception:
-                pass
-
-    dl_result = batch_download(
+    dl_result = json.loads(_batch_download_impl(
         unique_dois, output_dir,
         scihub_enabled=scihub_enabled,
         use_tor=use_tor,
         use_vpnsci=use_vpnsci,
-        progress_callback=_resolve_progress,
-    )
+        ctx=ctx, browser_mode=browser_mode, batch_id=batch_id, resume=resume, lanes=lanes,
+    ))
 
     dl_result["parse_stats"] = {
         "total_entries": len(entries),
@@ -1995,7 +2037,7 @@ def _publisher_login_impl(
                     "aps", "iop", "oxford", "acm")
         max_wait: Max seconds to wait for login (default 300)
     """
-    config = load_config()
+    config = request_config(load_config(), "headed")
     from .browser_cookies import publisher_login
     result = publisher_login(identifier, config, max_wait=max_wait)
     return json.dumps(result, ensure_ascii=False, indent=2)
@@ -2024,7 +2066,7 @@ def scansci_pdf_browser_login(
         login_type: One of "webvpn", "carsi", "ezproxy", "custom"
         custom_url: URL to open (required when login_type is "custom")
     """
-    config = load_config()
+    config = request_config(load_config(), "headed")
     from .browser_login import open_login_browser, webvpn_login, ezproxy_login
     from .config import DATA_DIR
     from pathlib import Path
@@ -2198,7 +2240,8 @@ def scansci_pdf_config(key: str = "", value: str = "", confirmed: bool = False) 
     if key:
         cfg = json.loads(scansci_pdf_config_get())
         raw = load_config()
-        configured = bool(str(raw.get(key) or "").strip())
+        saved = read_saved_config()
+        configured = key in saved and saved[key] is not None and saved[key] != ""
         value = cfg.get(key, "(unset)")
         if key in SENSITIVE_KEYS:
             value = "***" if configured else "(unset)"
@@ -2206,6 +2249,9 @@ def scansci_pdf_config(key: str = "", value: str = "", confirmed: bool = False) 
             "key": key,
             "value": value,
             "configured": configured,
+            "origin": "saved" if key in saved else "default",
+            "has_value": raw.get(key) is not None and raw.get(key) != "",
+            "default": mask_config_value(key, DEFAULT_CONFIG.get(key)),
         }
         if key == "sciverse_api_key" and not configured:
             payload["setup"] = (
@@ -2271,15 +2317,18 @@ def scansci_pdf_batch_download(
     resume: bool = True,
     resolve_titles: bool = True,
     lanes: bool | None = None,
+    browser_mode: str | None = None,
 ) -> str:
     """Batch download: identifiers OR file (txt/csv/xlsx/BibTeX/APA); auto DOI resolution; resumable batch_id; >=3 items default to lane scheduling (fast->grey->institutional); lanes=false for racing."""
     if file:
         suffix = Path(file).suffix.lower()
         if suffix == ".bib":
-            return scansci_pdf_import_bib(bib_file=file, output_dir=output_dir, scihub_enabled=scihub_enabled, use_tor=use_tor)
+            return scansci_pdf_import_bib(bib_file=file, output_dir=output_dir, scihub_enabled=scihub_enabled,
+                use_tor=use_tor, browser_mode=browser_mode, batch_id=batch_id, resume=resume, lanes=lanes)
         return scansci_pdf_resolve_and_download(
             file_path=file, output_dir=output_dir, scihub_enabled=scihub_enabled,
             use_tor=use_tor, use_vpnsci=use_vpnsci, resolve_titles=resolve_titles,
+            browser_mode=browser_mode, batch_id=batch_id, resume=resume, lanes=lanes,
         )
     if not identifiers:
         return json.dumps({"error": "provide identifiers[] or file"}, ensure_ascii=False)
@@ -2287,6 +2336,7 @@ def scansci_pdf_batch_download(
         identifiers=identifiers, output_dir=output_dir, scihub_enabled=scihub_enabled,
         use_tor=use_tor, use_vpnsci=use_vpnsci, batch_id=batch_id, resume=resume,
         lanes=lanes,
+        browser_mode=browser_mode,
     )
 
 

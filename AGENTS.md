@@ -10,7 +10,7 @@ directories listed below.
 - Python package `scansci-pdf` (`src/scansci_pdf`), Python 3.11+.
 - CLI entry point: `scansci-pdf` (`scansci-pdf run` starts the stdio MCP server;
   `scansci-pdf run --mode streamable_http` serves HTTP).
-- 18 MCP tools named `scansci_pdf_*`; see `.mcp.json` for the standard client
+- 20 MCP tools named `scansci_pdf_*`; see `.mcp.json` for the standard client
   configuration.
 
 ## Install for development

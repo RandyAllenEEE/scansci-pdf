@@ -84,8 +84,11 @@ def _restore_cookies_to_context(context: Any, config: dict[str, Any]) -> None:
 
 @contextlib.contextmanager
 def _visible_browser(config: dict[str, Any], publisher: str, *, viewport: dict | None = None):
-    """Open visible stealth browser with persistent profile. Falls back to ephemeral."""
+    """Open a browser using this request's mode and publisher profile."""
     from .browser_engine import close_shared_browser, is_available
+    from .browser_policy import request_config
+    if config.get("browser_mode"):
+        config = request_config(config)
 
     # Any resolved backend works (patchright default, camoufox fallback).
     if not is_available(config):
@@ -102,7 +105,7 @@ def _visible_browser(config: dict[str, Any], publisher: str, *, viewport: dict |
     try:
         ctx = launch_persistent_context(
             str(profile_dir),
-            headless=False, humanize=True,
+            headless=bool(config.get("browser_headless", False)), humanize=True,
             args=["--disable-features=CrossOriginOpenerPolicy"],
             config=config,
         )
@@ -113,7 +116,7 @@ def _visible_browser(config: dict[str, Any], publisher: str, *, viewport: dict |
     except Exception as _e:
         log.info(f"   [{publisher}] persistent context unavailable ({_e}), using ephemeral")
         _vp = viewport or {"width": 1440, "height": 900}
-        browser = launch(headless=False, humanize=True,
+        browser = launch(headless=bool(config.get("browser_headless", False)), humanize=True,
                          args=["--disable-features=CrossOriginOpenerPolicy"],
                          config=config)
         ctx = browser.new_context(viewport=_vp)

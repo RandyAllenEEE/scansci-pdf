@@ -570,6 +570,7 @@ def run_lanes(
         _progress.update(phase="灰色源竞速")
         raw = batch_download(
             grey_ids, str(out), scihub_enabled=True,
+            config=config,
             progress_callback=lambda done, total, current, result: (
                 _progress.advance(
                     bool(result and result.get("success")),
@@ -587,6 +588,7 @@ def run_lanes(
 
         def _inst_fetch_chunk(chunk: list[str]) -> list[dict[str, Any]]:
             cfg = ConfigAdapter.load()
+            cfg._config.update(config)
             cfg._config["output_dir"] = str(out)
             fetcher = PaperFetcher(cfg)
             rows: list[dict[str, Any]] = []

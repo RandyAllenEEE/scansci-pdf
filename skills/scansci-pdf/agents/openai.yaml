@@ -1,0 +1,10 @@
+interface:
+  display_name: "ScanSci PDF"
+  short_description: "核对论文与 DOI，导出引用，按需取得开放或获授权的全文 PDF"
+  default_prompt: "用 $scansci-pdf 核对这份参考文献清单的题名和 DOI，列出重复项与未确认条目。"
+dependencies:
+  tools:
+    - type: "mcp"
+      value: "scansci-pdf"
+      description: "Existing local ScanSci PDF MCP server"
+      transport: "stdio"

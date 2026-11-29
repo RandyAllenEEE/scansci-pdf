@@ -15,6 +15,16 @@ description: >
   without entitlement the tool returns open-access or preprint versions only.
 ---
 
+## 本分支的任务与配置约定
+
+下载工具支持每次调用的 `browser_mode`，取值为 `auto`、`headless`、`headed`。`auto` 和 `headless` 使用无头浏览器，`auto` 的交互登录由技能根据返回的 `login_requests` 调用现有登录工具后重试。显式 `headless` 任务报告待登录状态。登录工具使用可见浏览器。
+
+Codex 技能默认把论文保存到当前对话工作目录的 `papers`，并给 MCP 传绝对 `output_dir`。MCP 的其他客户端省略该参数时使用已保存的全局输出目录。缓存命中会将经过验证的原文件复制到本次目标目录。普通批次、车道批次和文件清单均支持 `batch_id` 与 `resume`。
+
+Codex 插件共用 `<CODEX_HOME>/mcp/scansci-pdf/data` 保存配置、Cookie 和浏览器资料，环境变量 `SCANSCI_PDF_DATA_DIR` 可指定已有数据目录。每个插件版本使用私有 Python 环境。单项配置查询的 `origin` 表示 `default` 或 `saved`，`configured` 表示显式保存的非空值，`has_value` 包括生效的默认值。通道是否可用还需查看通道检测结果。配置保存经过跨进程锁和原子替换，损坏的配置会明确报告修复路径。
+
+
+
 # scansci-pdf — 学术论文下载 MCP 服务
 
 

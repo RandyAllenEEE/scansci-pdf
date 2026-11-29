@@ -73,7 +73,8 @@ def login(
 ) -> None:
     """Log in to your institution via stealth browser. Cookies are saved for all future downloads."""
     from .config import load_config
-    config = load_config()
+    from .browser_policy import request_config
+    config = request_config(load_config(), "headed")
 
     if login_type == "cookies":
         from .browser_cookies import extract_via_browser
@@ -805,7 +806,8 @@ def federated_login(
     from .sources.carsi import CARSIClient
     from .config import load_config
 
-    config = load_config()
+    from .browser_policy import request_config
+    config = request_config(load_config(), "headed")
     client = CARSIClient(config)
 
     success = client.login(publisher, force=force)

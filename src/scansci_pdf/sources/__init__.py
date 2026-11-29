@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -17,6 +18,8 @@ from ..identifiers import is_arxiv_identifier, is_chinese_doi, normalize_doi, sa
 from ..log import get_logger
 from ..pdf_utils import fail
 from ..rename import rename_pdf, generate_filename as rename_pdf_generate_filename
+from ..browser_policy import request_config
+from ..storage import atomic_write_json, file_lock
 
 # Import compiled core functions if available (Cython .pyd/.so)
 try:
@@ -793,20 +796,21 @@ def _update_doi_index(
     """
     doi_index = target_dir / ".doi_index.json"
     try:
-        idx: dict[str, Any] = {}
-        if doi_index.exists():
-            idx = json.loads(doi_index.read_text(encoding="utf-8"))
-        existing = _index_entry(idx.get(doi)) if doi in idx else None
-        if existing:
-            source = source or existing["source"]
-            strategy = strategy or existing["strategy"]
-        idx[doi] = {
-            "file": str(file_path),
-            "source": source or "",
-            "strategy": strategy or (config or {}).get("download_strategy", "") or "",
-            "ts": time.time(),
-        }
-        doi_index.write_text(json.dumps(idx, indent=2, ensure_ascii=False), encoding="utf-8")
+        with file_lock(target_dir / ".doi_index.lock"):
+            idx: dict[str, Any] = {}
+            if doi_index.exists():
+                idx = json.loads(doi_index.read_text(encoding="utf-8"))
+            existing = _index_entry(idx.get(doi)) if doi in idx else None
+            if existing:
+                source = source or existing["source"]
+                strategy = strategy or existing["strategy"]
+            idx[doi] = {
+                "file": str(file_path),
+                "source": source or "",
+                "strategy": strategy or (config or {}).get("download_strategy", "") or "",
+                "ts": time.time(),
+            }
+            atomic_write_json(doi_index, idx)
     except Exception:
         pass
 
@@ -854,7 +858,51 @@ def _auto_rename(result: dict[str, Any], identifier: str, config: dict[str, Any]
 # timeout while the server is still racing sources) used to start a second,
 # parallel browser task for the same paper — the "infinite popup" experience.
 _INFLIGHT_LOCK = threading.Lock()
-_INFLIGHT: set[str] = set()
+_INFLIGHT: set[tuple[str, str]] = set()
+
+
+def _materialize_cached_result(result: dict[str, Any], target_dir: Path, config: dict[str, Any]) -> dict[str, Any] | None:
+    """Validate and copy a cached paper into this request's output directory."""
+    import hashlib
+    import os
+    import shutil
+    import tempfile
+    from ..pdf_utils import is_pdf_file
+
+    if not result.get("success") or not result.get("file"):
+        return None
+    source = Path(result["file"]).resolve()
+    if not source.is_file() or source.stat().st_size == 0:
+        return None
+    if source.suffix.lower() == ".pdf" and not is_pdf_file(source):
+        return None
+    if not _index_strategy_compatible(result, config):
+        return None
+    if config.get("scihub_enabled") is False and any(
+        name in str(result.get("source", "")).lower() for name in ("sci-hub", "scihub", "scibban", "libgen")
+    ):
+        return None
+    target_dir = target_dir.resolve()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target = target_dir / source.name
+    if source != target:
+        with file_lock(target_dir / ".cached-files.lock"):
+            if target.exists() and hashlib.sha256(target.read_bytes()).digest() != hashlib.sha256(source.read_bytes()).digest():
+                digest = hashlib.sha256(source.read_bytes()).hexdigest()[:12]
+                target = target.with_name(f"{target.stem}-{digest}{target.suffix}")
+            if not target.exists():
+                handle, name = tempfile.mkstemp(dir=target_dir, prefix=".cached-", suffix=".part")
+                os.close(handle)
+                temporary = Path(name)
+                try:
+                    shutil.copyfile(source, temporary)
+                    os.replace(temporary, target)
+                finally:
+                    temporary.unlink(missing_ok=True)
+    copied = {**result, "file": str(target), "cached": True}
+    _update_doi_index(target_dir, str(result.get("doi") or result.get("identifier", "")), target,
+                      source=str(result.get("source", "")), config=config)
+    return copied
 
 
 # Per-download record of WHY each racing source failed. A channel being
@@ -891,15 +939,19 @@ def download(
     _institutional: bool = True,
     _validated: bool = False,
     strategy: str | None = None,
+    browser_mode: str | None = None,
+    config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    key = identifier.strip()
-    if not is_arxiv_identifier(key):
-        key = normalize_doi(key)
+    config = request_config(config if config is not None else load_config(), browser_mode)
+    paper_key = identifier.strip()
+    if not is_arxiv_identifier(paper_key):
+        paper_key = normalize_doi(paper_key)
+    key = (paper_key.lower(), os.path.normcase(str(Path(output_dir or config["output_dir"]).resolve())))
     with _INFLIGHT_LOCK:
         if key in _INFLIGHT:
             log.info(f"   Single-flight: download already in progress for {key}")
             return fail(
-                key,
+                paper_key,
                 reason="download already in progress for this identifier",
                 error_type="in_progress",
                 action="wait for the in-flight attempt to finish (it is still "
@@ -918,6 +970,7 @@ def download(
             _institutional=_institutional,
             _validated=_validated,
             strategy=strategy,
+            config=config,
         )
     finally:
         with _INFLIGHT_LOCK:
@@ -936,9 +989,10 @@ def _download_impl(
     _institutional: bool = True,
     _validated: bool = False,
     strategy: str | None = None,
+    config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     race_failures: list[dict[str, str]] = []
-    config = load_config()
+    config = dict(config) if config is not None else load_config()
     DATA_DIR.mkdir(parents=True, exist_ok=True)
 
     if scihub_enabled is not None:
@@ -962,7 +1016,7 @@ def _download_impl(
         config["scihub_enabled"] = False
         config["download_strategy"] = "legal_only"
 
-    target_dir = Path(output_dir) if output_dir else Path(config["output_dir"])
+    target_dir = Path(output_dir or config["output_dir"]).resolve()
     target_dir.mkdir(parents=True, exist_ok=True)
 
     _cleanup_stale_files(target_dir)
@@ -972,9 +1026,8 @@ def _download_impl(
 
     cached = cache_get(identifier, config)
     if cached and cached.get("success"):
-        cached_file = Path(cached.get("file", ""))
-        if cached_file.exists():
-            cached["cached"] = True
+        cached = _materialize_cached_result(cached, target_dir, config)
+        if cached:
             if bibtex:
                 from ..bibtex import fetch_bibtex
                 cached["bibtex"] = fetch_bibtex(identifier, config)
@@ -1019,6 +1072,7 @@ def _download_impl(
                             "ts": time.time(),
                         }
                         doi_index.write_text(json.dumps(idx, indent=2, ensure_ascii=False), encoding="utf-8")
+                        result.setdefault("strategy", config.get("download_strategy", "fastest"))
                         cache_set(identifier, result, config)
                         return result
                 # Stale (file deleted), TTL-expired, or strategy-mismatched entry —
@@ -1042,6 +1096,7 @@ def _download_impl(
                         "doi": doi, "file": str(candidate),
                         "source": "local_cache", "cached": True,
                     }
+                    result.setdefault("strategy", config.get("download_strategy", "fastest"))
                     cache_set(identifier, result, config)
                     return result
 
@@ -1061,6 +1116,7 @@ def _download_impl(
             )
             if rename:
                 _auto_rename(result, identifier, config, doi=identifier, target_dir=target_dir)
+            result.setdefault("strategy", config.get("download_strategy", "fastest"))
             cache_set(identifier, result, config)
             if bibtex:
                 from ..bibtex import fetch_bibtex
@@ -1088,6 +1144,7 @@ def _download_impl(
             )
             if rename:
                 _auto_rename(result, identifier, config, doi=doi, target_dir=target_dir)
+            result.setdefault("strategy", config.get("download_strategy", "fastest"))
             cache_set(identifier, result, config)
             if bibtex:
                 from ..bibtex import fetch_bibtex
@@ -1124,6 +1181,7 @@ def _download_impl(
                 )
                 if rename:
                     _auto_rename(result, identifier, config, doi=doi, target_dir=target_dir)
+                result.setdefault("strategy", config.get("download_strategy", "fastest"))
                 cache_set(identifier, result, config)
                 if bibtex:
                     from ..bibtex import fetch_bibtex
@@ -1145,6 +1203,7 @@ def _download_impl(
                     from ..caj import caj_hints
                     result["format"] = "caj"
                     result.update(caj_hints(p))
+                result.setdefault("strategy", config.get("download_strategy", "fastest"))
                 cache_set(identifier, result, config)
                 if rename:
                     _auto_rename(result, identifier, config, doi=doi, target_dir=target_dir)
@@ -1311,6 +1370,7 @@ def _save_progress(batch_id: str, identifier: str, result: dict[str, Any]) -> No
     progress_file = _get_progress_file(batch_id)
     progress_file.parent.mkdir(parents=True, exist_ok=True)
     entry = {
+        **result,
         "identifier": identifier,
         "success": result.get("success", False),
         "source": result.get("source", "none"),
@@ -1320,7 +1380,7 @@ def _save_progress(batch_id: str, identifier: str, result: dict[str, Any]) -> No
         "reason": result.get("reason", ""),
     }
     line = json.dumps(entry, ensure_ascii=False) + "\n"
-    with _progress_lock:
+    with _progress_lock, file_lock(progress_file.with_suffix(".lock")):
         with progress_file.open("a", encoding="utf-8") as f:
             f.write(line)
 
@@ -1376,6 +1436,8 @@ def _publisher_result_to_standard(
             "file": str(dst), "source": f"institutional:{transport}:{publisher_name}",
             "full_text_length": result.text_length,
         }
+    if getattr(result, "state", "") == "login_required":
+        return fail(doi, result.reason, error_type="paywall", action="login_required")
     return fail(doi, result.reason or "institutional download failed")
 
 
@@ -1628,7 +1690,7 @@ def _batch_institutional_phase(
         result = download(
             doi, output_dir,
             scihub_enabled=(config.get("scihub_enabled", True) if scihub_enabled is None else scihub_enabled),
-            use_vpnsci=use_vpnsci, _institutional=True,
+            use_vpnsci=use_vpnsci, _institutional=True, config=config,
         )
         results_map[doi] = result
         _save_progress(batch_id, doi, result)
@@ -1661,9 +1723,7 @@ def _write_download_results(results: list[dict[str, Any]], output_dir: str | Pat
         }
         report.update(extra)
         target = out / "download_results.json"
-        tmp = out / "download_results.json.tmp"
-        tmp.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(target)
+        atomic_write_json(target, report)
     except Exception:
         pass
 
@@ -1678,18 +1738,20 @@ def _apply_preprint_fallbacks(
     scihub_enabled: bool | None,
     use_tor: bool,
     use_vpnsci: bool,
+    config: dict[str, Any] | None = None,
 ) -> None:
     """Retry failed DOIs with their matched preprint arXiv IDs, in place.
 
     Updates ``final_map`` (and the batch progress file) when a fallback
     download succeeds so downstream result aggregation picks it up.
     """
+    request_options = {"config": config} if config is not None else {}
     for ident in [i for i in identifiers if not (final_map.get(i) or {}).get("success")]:
         for fallback_id in fallbacks.get(ident, []):
             log.info(f"   [Fallback] {ident} -> preprint {fallback_id}")
             fb_result = download(
                 fallback_id, output_dir,
-                scihub_enabled=scihub_enabled, use_tor=use_tor, use_vpnsci=False, _institutional=False,
+                scihub_enabled=scihub_enabled, use_tor=use_tor, use_vpnsci=False, _institutional=False, **request_options,
             )
             if fb_result and fb_result.get("success"):
                 fb_result["identifier"] = ident
@@ -1711,8 +1773,13 @@ def batch_download(
     batch_id: str | None = None,
     resume: bool = True,
     fallbacks: dict[str, list[str]] | None = None,
+    browser_mode: str | None = None,
+    config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    config = load_config()
+    config = request_config(config if config is not None else load_config(), browser_mode)
+    if scihub_enabled is not None:
+        config["scihub_enabled"] = scihub_enabled
+    output_dir = str(Path(output_dir or config["output_dir"]).resolve())
     workers = config.get("batch_workers", 5)
 
     # Duplicate detection via DOI normalization
@@ -1738,7 +1805,10 @@ def batch_download(
     # Load previous progress for resume
     completed_map: dict[str, dict[str, Any]] = {}
     if resume:
-        completed_map = _load_progress(batch_id)
+        completed_map = {
+            ident: cached for ident, row in _load_progress(batch_id).items()
+            if (cached := _materialize_cached_result(row, Path(output_dir), config))
+        }
         if completed_map:
             log.info(f"Resuming batch {batch_id}: {len(completed_map)} already completed")
 
@@ -1828,7 +1898,7 @@ def batch_download(
             if elapsed < delay_between:
                 time.sleep(delay_between - elapsed)
             last_download_time[0] = time.time()
-        return download(ident, output_dir, scihub_enabled=scihub_enabled, use_tor=use_tor, use_vpnsci=use_vpnsci, _institutional=False, _validated=True)
+        return download(ident, output_dir, scihub_enabled=scihub_enabled, use_tor=use_tor, use_vpnsci=use_vpnsci, _institutional=False, _validated=True, config=config)
 
     results: list[dict[str, Any] | None] = [None] * total
     total_budget = float(config.get("batch_total_timeout", 600))
@@ -1886,7 +1956,10 @@ def batch_download(
         results = [phase1_results[ident] for ident in pending_identifiers]
 
     # Reload progress to include newly-saved invalid results
-    final_map = _load_progress(batch_id)
+    final_map = {
+        ident: cached for ident, row in _load_progress(batch_id).items()
+        if (cached := _materialize_cached_result(row, Path(output_dir), config))
+    }
 
     # Preprint fallback: DOIs that failed every phase retry with the arXiv
     # preprint IDs recorded in the ScanSci Find download queue (fallbacks map).
@@ -1894,6 +1967,7 @@ def batch_download(
         _apply_preprint_fallbacks(
             fallbacks, pending_identifiers, final_map, batch_id,
             output_dir=output_dir, scihub_enabled=scihub_enabled, use_tor=use_tor, use_vpnsci=use_vpnsci,
+            config=config,
         )
 
     # Build a lookup from pending_identifiers → download results

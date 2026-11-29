@@ -8,6 +8,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+from .storage import atomic_write_json, file_lock
+
 DATA_DIR = Path(os.environ.get("SCANSCI_PDF_DATA_DIR", str(Path.home() / ".scansci-pdf")))
 CONFIG_FILE = DATA_DIR / "config.json"
 
@@ -100,6 +102,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "batch_stagger_seconds": 0.3,
     "min_pdf_size_bytes": 10000,
     "browser_headless": False,
+    "browser_mode": "auto",
     "browser_humanize": True,
     # 浏览器后端：patchright（默认，Apache-2.0 开源 playwright fork，内核随本机 Chrome 自动更新）、
     # camoufox（反检测 Firefox 回退），或 ego-lite（通过 CDP 连接已运行的 ego lite 桌面浏览器）。
@@ -185,26 +188,37 @@ def _apply_compliance_profile(config: dict[str, Any]) -> dict[str, Any]:
 
 def load_config() -> dict[str, Any]:
     config = DEFAULT_CONFIG.copy()
-    if CONFIG_FILE.exists():
-        try:
-            with CONFIG_FILE.open("r", encoding="utf-8") as fh:
-                existing = json.load(fh)
-            if isinstance(existing, dict):
-                config.update(existing)
-        except Exception:
-            pass
+    saved = read_saved_config()
+    config.update(saved)
+    if "browser_mode" not in saved and any(key in saved for key in ("browser_headless", "scihub_browser_headless")):
+        config["browser_mode"] = ""
     for key, value in DEFAULT_CONFIG.items():
         config.setdefault(key, value)
     return _apply_compliance_profile(config)
 
 
-def save_config(config: dict[str, Any]) -> None:
+def read_saved_config() -> dict[str, Any]:
+    if not CONFIG_FILE.exists():
+        return {}
+    try:
+        existing = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+        if not isinstance(existing, dict):
+            raise ValueError("expected a JSON object")
+        return existing
+    except (ValueError, OSError) as exc:
+        raise ValueError(f"Cannot read configuration {CONFIG_FILE}: {exc}. Repair this file before saving settings.") from exc
+
+
+def _save_config_unlocked(config: dict[str, Any]) -> None:
     # `profile` is derived from the process environment, never persisted: the
     # same config file may be used by the full package and the Qoder edition.
     persisted = {k: v for k, v in config.items() if k != "profile"}
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    with CONFIG_FILE.open("w", encoding="utf-8") as fh:
-        json.dump(persisted, fh, indent=2, ensure_ascii=False)
+    atomic_write_json(CONFIG_FILE, persisted)
+
+
+def save_config(config: dict[str, Any]) -> None:
+    with file_lock(CONFIG_FILE.with_suffix(".lock")):
+        _save_config_unlocked(config)
 
 
 _VALIDATION_RULES: dict[str, tuple[type, Any, Any]] = {
@@ -227,6 +241,11 @@ _VALID_STRATEGIES = frozenset({"fastest", "scihub_first", "scihub_only", "grey_o
 
 
 def update_config(key: str, value: str) -> dict[str, Any]:
+    with file_lock(CONFIG_FILE.with_suffix(".lock")):
+        return _update_config_unlocked(key, value)
+
+
+def _update_config_unlocked(key: str, value: str) -> dict[str, Any]:
     import warnings as _warnings
 
     config = load_config()
@@ -254,8 +273,11 @@ def update_config(key: str, value: str) -> dict[str, Any]:
                 f"Invalid download_strategy '{value}'. Valid options: {', '.join(sorted(_VALID_STRATEGIES))}"
             )
         config[key] = value_lower
-        save_config(config)
+        _save_config_unlocked(config)
         return config
+
+    if key == "browser_mode" and value not in ("", "auto", "headless", "headed"):
+        raise ValueError("browser_mode must be auto, headless, or headed")
 
     if key in config:
         old_type = type(config[key])
@@ -293,7 +315,7 @@ def update_config(key: str, value: str) -> dict[str, Any]:
         if config[key] < min_val or config[key] > max_val:
             config[key] = DEFAULT_CONFIG[key]
 
-    save_config(config)
+    _save_config_unlocked(config)
     return config
 
 
