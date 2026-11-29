@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 import atexit
 from pathlib import Path
@@ -392,22 +393,55 @@ def carsi_login(publisher: str, config: dict[str, Any], *, login_url: str, domai
 
     def _detect(context: Any, page: Any) -> bool:
         try:
-            current_url = page.url
-            on_publisher = any(d in current_url for d in domains)
-            on_login = any(x in current_url.lower() for x in ("login", "institutional", "wayf", "saml", "cas", "idp"))
-            if not on_publisher or on_login:
-                return False
+            cookies = context.cookies()
             # The URL gate alone false-positives: some publishers bounce the
             # unauthenticated visitor to their homepage, which passes the URL
             # check before the user has seen the IdP (#29). Require a
-            # federated-auth artifact — completing CARSI always leaves a
-            # Shibboleth/SAML session cookie or an IdP-domain (.edu.cn)
-            # cookie in the context.
-            for c in context.cookies():
-                name = (c.get("name") or "").lower()
-                dom = (c.get("domain") or "").lower()
-                if "shibsession" in name or "saml" in name or "idp" in dom or dom.endswith(".edu.cn"):
-                    return True
+            # federated-auth artifact or the publisher's explicit access UI.
+            has_federated_cookie = any(
+                "shibsession" in (c.get("name") or "").lower()
+                or "saml" in (c.get("name") or "").lower()
+                or "idp" in (c.get("domain") or "").lower()
+                or (c.get("domain") or "").lower().endswith(".edu.cn")
+                for c in cookies
+            )
+            # SSO may finish in a popup while the original tab stays on WAYF.
+            pages = list(getattr(context, "pages", []))
+            if page not in pages:
+                pages.append(page)
+            for candidate in pages:
+                try:
+                    current_url = candidate.url
+                    hostname = (urlparse(current_url).hostname or "").lower()
+                    if not any(hostname == d or hostname.endswith("." + d) for d in domains):
+                        continue
+                    if publisher == "ieee":
+                        # IEEE can return to wayf.jsp after successful SSO and
+                        # need not retain a generic Shibboleth/IdP cookie. The
+                        # access-provider banner plus Sign Out is its own
+                        # positive institutional-access evidence.
+                        try:
+                            text = candidate.locator("body").inner_text(timeout=1500)
+                            banner = re.search(
+                                r"Access\s+provided\s+by\s*:\s*(?P<provider>.{1,300}?)\s+Sign\s+Out\b",
+                                text,
+                                re.IGNORECASE | re.DOTALL,
+                            )
+                            if banner and banner.group("provider").strip() and cookies:
+                                return True
+                        except Exception:
+                            # A transient DOM timeout must not disable the
+                            # existing federated-cookie detection below.
+                            pass
+                    on_login = any(
+                        word in current_url.lower()
+                        for word in ("login", "institutional", "wayf", "saml", "cas", "idp")
+                    )
+                    if not on_login and has_federated_cookie:
+                        return True
+                except Exception:
+                    # Closed popups must not hide another authenticated tab.
+                    continue
             return False
         except Exception:
             return False
