@@ -190,8 +190,8 @@ def load_config() -> dict[str, Any]:
     config = DEFAULT_CONFIG.copy()
     saved = read_saved_config()
     config.update(saved)
-    if "browser_mode" not in saved and any(key in saved for key in ("browser_headless", "scihub_browser_headless")):
-        config["browser_mode"] = ""
+    if "browser_mode" not in saved and saved.get("browser_headless") is True:
+        config["browser_mode"] = "headless"
     for key, value in DEFAULT_CONFIG.items():
         config.setdefault(key, value)
     return _apply_compliance_profile(config)

@@ -117,6 +117,17 @@ def test_invalid_browser_mode():
         request_config({}, "invalid")
 
 
+@pytest.mark.parametrize("legacy,expected", [(False, "auto"), (True, "headless")])
+def test_legacy_config_keeps_background_default(isolated, legacy, expected):
+    config.DATA_DIR.mkdir()
+    original = json.dumps({"browser_headless": legacy, "email": "researcher@institution.edu"})
+    config.CONFIG_FILE.write_text(original, encoding="utf-8")
+    effective = config.load_config()
+    assert effective["browser_mode"] == expected
+    assert request_config(effective)["browser_headless"] is True
+    assert config.CONFIG_FILE.read_text(encoding="utf-8") == original
+
+
 def test_cache_is_copied_to_requested_directory(paper, tmp_path):
     original = paper.read_bytes()
     result = sources._materialize_cached_result(record(paper), tmp_path / "项目 B", {})
