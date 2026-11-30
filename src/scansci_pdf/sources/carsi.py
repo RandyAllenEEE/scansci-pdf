@@ -7,7 +7,6 @@ publishers like Elsevier, Springer Nature, Wiley, ACS, etc.
 from __future__ import annotations
 
 import json
-import os
 import re
 import threading
 import time
@@ -35,7 +34,6 @@ log = get_logger()
 _PUBLISHER_CONFIGS_FILE = DATA_DIR / "publisher_carsi.json"
 _PKG_DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 _PKG_PUBLISHER_CONFIGS_FILE = _PKG_DATA_DIR / "publisher_carsi.json"
-_HTTP_COOKIE_MAX_AGE_HOURS = 24
 
 
 @dataclass
@@ -61,15 +59,52 @@ def _load_publisher_configs() -> dict[str, PublisherCARSIConfig]:
     return configs
 
 
+def _on_publisher_domain(url: str, domains: list[str]) -> bool:
+    hostname = urlparse(url).hostname or ""
+    return any(hostname == domain or hostname.endswith("." + domain) for domain in domains)
+
+
 def detect_publisher(url: str) -> str | None:
     """Detect publisher key from a URL."""
-    hostname = urlparse(url).hostname or ""
     configs = _load_publisher_configs()
     for key, cfg in configs.items():
-        for domain in cfg.domains:
-            if domain in hostname:
-                return key
+        if _on_publisher_domain(url, cfg.domains):
+            return key
     return None
+
+
+def _read_cookie_file(path: Path) -> list[Any]:
+    cookies = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(cookies, list) or not cookies:
+        raise ValueError("Expected a nonempty list of cookies")
+    return cookies
+
+
+def _usable_cookies(cookies: list[Any], now: float) -> list[dict[str, Any]]:
+    return [
+        cookie for cookie in cookies
+        if isinstance(cookie, dict)
+        and all(isinstance(cookie.get(field), str) for field in ("name", "value", "domain"))
+        and cookie["name"] and cookie["domain"] and _is_cookie_valid(cookie, now)
+    ]
+
+
+def _ieee_sign_in_required(page: Any, domains: list[str]) -> bool:
+    from ..browser_login import has_ieee_access_banner
+
+    try:
+        url = page.url
+        if not _on_publisher_domain(url, domains):
+            return False
+        body = page.locator("body").inner_text(timeout=1500)
+        if has_ieee_access_banner(body):
+            return False
+        return urlparse(url).path.lower() == "/servlet/wayf.jsp" or bool(re.search(
+            r"sign\s+in\s+to\s+(?:access|view|download)|purchase\s+this\s+article|access\s+through\s+your\s+institution",
+            body, re.IGNORECASE,
+        ))
+    except Exception:
+        return False
 
 
 class CARSIClient:
@@ -93,23 +128,20 @@ class CARSIClient:
         try:
             now = time.time()
             age = max(0.0, (now - path.stat().st_mtime) / 3600)
-            result.update(has_cookies=True, cookie_age_hours=round(age, 2), http_cookie_fresh=age <= _HTTP_COOKIE_MAX_AGE_HOURS)
-            cookies = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(cookies, list) or not cookies:
-                result["cookie_state"] = "invalid"
-            elif any(
-                isinstance(cookie, dict) and cookie.get("name") and cookie.get("domain")
-                and "value" in cookie and _is_cookie_valid(cookie, now)
-                for cookie in cookies
-            ):
-                result["cookie_state"] = "saved"
-            else:
-                result["cookie_state"] = "unusable"
+            result.update(has_cookies=True, cookie_age_hours=round(age, 2))
+            cookies = _usable_cookies(_read_cookie_file(path), now)
+            result["cookie_state"] = "saved" if cookies else "unusable"
         except FileNotFoundError:
             result = {"cookie_file": str(path), "has_cookies": False, "cookie_state": "missing"}
         except (OSError, ValueError, TypeError):
             result["cookie_state"] = "invalid"
         return result
+
+    def _saved_cookies(self, publisher: str) -> list[dict[str, Any]]:
+        try:
+            return _usable_cookies(_read_cookie_file(self._cookie_path(publisher)), time.time())
+        except (OSError, ValueError):
+            return []
 
     def _get_session(self, publisher: str) -> requests.Session:
         if publisher not in self._sessions:
@@ -128,11 +160,14 @@ class CARSIClient:
     def login(self, publisher: str, force: bool = False) -> bool:
         """Ensure we have a valid CARSI session for the given publisher."""
         with self._login_lock:
-            if not force and self._try_load_cookies(publisher):
+            if not force and self._restore_http_cookies(publisher) and self._validate_session(publisher):
                 log.info(f"   [CARSI] Loaded saved cookies for {publisher}")
                 return True
             log.info(f"   [CARSI] No valid session for {publisher}. Opening browser...")
-            return self._browser_login(publisher)
+            if not self._browser_login(publisher):
+                return False
+            self._restore_http_cookies(publisher)
+            return True
 
     def fetch(self, url: str, **kwargs) -> requests.Response | None:
         """Fetch a URL using CARSI-authenticated session."""
@@ -140,7 +175,10 @@ class CARSIClient:
         if not publisher:
             return None
 
-        if not self.login(publisher):
+        if publisher == "ieee":
+            # Try the requested resource before asking for a browser login.
+            self._restore_http_cookies(publisher)
+        elif not self.login(publisher):
             return None
 
         sess = self._get_session(publisher)
@@ -182,7 +220,7 @@ class CARSIClient:
 
         idp_en = _IDP_MAP.get(idp_name, idp_name)
 
-        from ..pdf_utils import is_pdf_file, success as _success
+        from ..pdf_utils import fail, is_pdf_file, success as _success
 
         # Serialize browser opens across threads — only one browser at a time
         with self._login_lock:
@@ -201,18 +239,22 @@ class CARSIClient:
                         return None
 
                     # Restore saved cookies if any (supplements persistent profile)
-                    cookie_file = self._cookie_path(publisher)
-                    if cookie_file.exists():
+                    cookies = self._saved_cookies(publisher)
+                    if cookies:
                         try:
-                            saved = json.loads(cookie_file.read_text(encoding="utf-8"))
                             pw_cookies = []
-                            for c in saved:
-                                pw_c = {"name": c["name"], "value": c["value"], "domain": c.get("domain", ""), "path": c.get("path", "/")}
-                                if pw_c["domain"]:
-                                    pw_cookies.append(pw_c)
-                            if pw_cookies:
-                                context.add_cookies(pw_cookies)
-                                log.info(f"   [CARSI-Browser] Restored {len(pw_cookies)} cookies from file")
+                            for cookie in cookies:
+                                restored = {key: cookie[key] for key in ("name", "value", "domain")}
+                                restored["path"] = cookie.get("path") or "/"
+                                for key in ("secure", "httpOnly", "sameSite"):
+                                    if key in cookie:
+                                        restored[key] = cookie[key]
+                                expiry = cookie.get("expires")
+                                if isinstance(expiry, (int, float)) and expiry > 0:
+                                    restored["expires"] = expiry
+                                pw_cookies.append(restored)
+                            context.add_cookies(pw_cookies)
+                            log.info(f"   [CARSI-Browser] Restored {len(pw_cookies)} cookies from file")
                         except Exception:
                             pass
 
@@ -259,8 +301,10 @@ class CARSIClient:
                     else:
                         log.info("   [CARSI-Browser] Cloudflare challenge did not resolve")
 
+                    ieee_sign_in_required = publisher == "ieee" and _ieee_sign_in_required(page, cfg.domains)
+
                     # Step 1b: Check if restored cookies already grant access
-                    has_cookies = cookie_file.exists()
+                    has_cookies = bool(cookies)
                     needs_login = False
                     try:
                         needs_login = page.evaluate("""
@@ -309,7 +353,9 @@ class CARSIClient:
                             except Exception:
                                 log.info("   [CARSI-Browser] Cookie probe error, will re-login")
 
-                    if not cookies_valid:
+                    # IEEE can use the saved browser session on the article
+                    # itself. Interactive sign-in is handled by the login tool.
+                    if publisher != "ieee" and not cookies_valid:
                         # Step 2: Navigate to "Institutional login" link on article page
                         sso_href = page.evaluate(_SSO_LINK_FINDER_JS)
                         if sso_href:
@@ -382,14 +428,14 @@ class CARSIClient:
                         else:
                             log.info("   [CARSI-Browser] Already authenticated")
 
-                    # Step 5: Navigate to article (with CARSI auth now)
-                    time.sleep(2)
-                    log.info(f"   [CARSI-Browser] Navigating to article: {article_url[:60]}")
-                    try:
-                        page.goto(article_url, wait_until="domcontentloaded", timeout=30000)
-                        time.sleep(5)
-                    except Exception:
-                        pass
+                        # Return to the article after the authentication navigation.
+                        time.sleep(2)
+                        log.info(f"   [CARSI-Browser] Navigating to article: {article_url[:60]}")
+                        try:
+                            page.goto(article_url, wait_until="domcontentloaded", timeout=30000)
+                            time.sleep(5)
+                        except Exception:
+                            pass
 
                     # Check for PDF via network capture
                     saved = _try_save_captured()
@@ -469,6 +515,11 @@ class CARSIClient:
                             return saved
 
                     log.info(f"   [CARSI-Browser] No PDF found. Title: {page.title()[:40]} URL: {page.url[:60]}")
+                    if publisher == "ieee" and (
+                        ieee_sign_in_required or _ieee_sign_in_required(page, cfg.domains)
+                    ):
+                        return fail(doi, "IEEE Xplore requests institutional sign-in",
+                                    error_type="paywall", action="login_required")
                     return None
 
             except Exception as e:
@@ -490,24 +541,21 @@ class CARSIClient:
                     pass
         return None
 
-    def _try_load_cookies(self, publisher: str) -> bool:
-        cookie_file = self._cookie_path(publisher)
-        if not cookie_file.exists():
-            return False
-        try:
-            cookies = json.loads(cookie_file.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
-            return False
-
+    def _restore_http_cookies(self, publisher: str) -> bool:
+        cookies = self._saved_cookies(publisher)
         sess = self._get_session(publisher)
+        sess.cookies.clear()
         for cookie in cookies:
+            expiry = cookie.get("expires")
             sess.cookies.set(
                 cookie["name"],
                 cookie["value"],
-                domain=cookie.get("domain", ""),
-                path=cookie.get("path", "/"),
+                domain=cookie["domain"],
+                path=cookie.get("path") or "/",
+                expires=int(expiry) if isinstance(expiry, (int, float)) and expiry > 0 else None,
+                secure=cookie.get("secure") is True,
             )
-        return self._validate_session(publisher)
+        return bool(cookies)
 
     def _validate_session(self, publisher: str) -> bool:
         cfg = self._publisher_configs.get(publisher)
@@ -515,27 +563,19 @@ class CARSIClient:
             return False
         sess = self._get_session(publisher)
 
-        # This local freshness window is separate from publisher entitlement.
-        cookie_file = self._cookie_path(publisher)
-        try:
-            age_hours = (time.time() - os.path.getmtime(cookie_file)) / 3600
-            if age_hours > _HTTP_COOKIE_MAX_AGE_HOURS:
-                log.info(f"   [CARSI] Cookies for {publisher} expired ({age_hours:.1f}h old)")
-                return False
-        except OSError:
-            return False
-
-        # Validate by hitting a publisher page that requires auth
-        # Use the main domain, not login_url (which always contains "login")
+        # Check the publisher's current response.
         try:
             test_url = f"https://{cfg.domains[0]}/"
-            resp = sess.get(test_url, timeout=15, allow_redirects=True)
-            # If we get redirected to a SSO/CAS/WAYF page, session is invalid
-            url_lower = resp.url.lower()
-            sso_keywords = ("wayf", "shibboleth", "saml", "idp.bayern", "passport")
-            if any(k in url_lower for k in sso_keywords):
-                return False
-            return resp.status_code == 200
+            with sess.get(test_url, timeout=15, allow_redirects=True) as resp:
+                if resp.status_code != 200 or not _on_publisher_domain(resp.url, cfg.domains):
+                    return False
+                if publisher == "ieee":
+                    from bs4 import BeautifulSoup
+                    from ..browser_login import has_ieee_access_banner
+
+                    return has_ieee_access_banner(BeautifulSoup(resp.text, "html.parser").get_text(" ", strip=True))
+                sso_keywords = ("wayf", "shibboleth", "saml", "idp.bayern", "passport")
+                return not any(keyword in resp.url.lower() for keyword in sso_keywords)
         except requests.RequestException:
             return False
 

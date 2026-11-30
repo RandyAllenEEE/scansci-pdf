@@ -379,6 +379,15 @@ def webvpn_login(config: dict[str, Any]) -> bool:
     return open_login_browser(base, config, cookie_file=cookie_file, max_wait=600)
 
 
+def has_ieee_access_banner(text: str) -> bool:
+    """Recognize IEEE Xplore's institutional access indicator."""
+    banner = re.search(
+        r"Access\s+provided\s+by\s*:\s*(?P<provider>.{1,300}?)\s+Sign\s+Out\b",
+        text, re.IGNORECASE | re.DOTALL,
+    )
+    return bool(banner and banner.group("provider").strip())
+
+
 def carsi_login(publisher: str, config: dict[str, Any], *, login_url: str, domains: list[str]) -> bool:
     """Login to CARSI federated authentication via stealth browser."""
     from .config import carsi_cookie_directory
@@ -416,12 +425,7 @@ def carsi_login(publisher: str, config: dict[str, Any], *, login_url: str, domai
                         # positive institutional-access evidence.
                         try:
                             text = candidate.locator("body").inner_text(timeout=1500)
-                            banner = re.search(
-                                r"Access\s+provided\s+by\s*:\s*(?P<provider>.{1,300}?)\s+Sign\s+Out\b",
-                                text,
-                                re.IGNORECASE | re.DOTALL,
-                            )
-                            if banner and banner.group("provider").strip() and cookies:
+                            if has_ieee_access_banner(text) and cookies:
                                 return True
                         except Exception:
                             # A transient DOM timeout must not disable the

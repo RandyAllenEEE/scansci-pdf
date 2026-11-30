@@ -1709,7 +1709,7 @@ def scansci_pdf_vpnsci_schools(query: str | None = None) -> str:
     return json.dumps({"total": len(results), "showing": len(schools), "schools": schools}, ensure_ascii=False)
 
 
-def scansci_pdf_carsi_login(publisher: str | None = None) -> str:
+def scansci_pdf_carsi_login(publisher: str | None = None, force: bool = False) -> str:
     """Login via CARSI federated authentication for publisher institutional access.
 
     Opens browser to publisher's institutional login page. Cookies are saved
@@ -1743,7 +1743,7 @@ def scansci_pdf_carsi_login(publisher: str | None = None) -> str:
         from .sources.cn_databases import _ensure_cn_login
         ok = _ensure_cn_login(target_publisher, config)
     else:
-        ok = client.login(target_publisher)
+        ok = client.login(target_publisher, force=force)
     if ok:
         return json.dumps({"success": True, "message": f"CARSI login successful for {target_publisher}.", "idp": idp_name})
     return json.dumps({"success": False, "error": "Login failed or timed out. Make sure Chrome is installed."})
@@ -2177,14 +2177,15 @@ def scansci_pdf_login(
     custom_url: str = "",
     cookie_file: str = "",
     max_wait: int = 300,
+    force: bool = False,
 ) -> str:
-    """Unified institutional login; cookies reused. kind: publisher (DOI SSO, default) | webvpn | carsi (+publisher) | ezproxy | custom (+custom_url) | cookie_import (+cookie_file)."""
+    """Institutional login. kind: publisher (DOI SSO) | webvpn | carsi (+publisher, force=true to renew) | ezproxy | custom (+custom_url) | cookie_import (+cookie_file)."""
     if kind == "publisher":
         return _publisher_login_impl(identifier, max_wait)
     if kind == "webvpn":
         return scansci_pdf_vpnsci_login()
     if kind == "carsi":
-        return scansci_pdf_carsi_login(publisher=publisher)
+        return scansci_pdf_carsi_login(publisher=publisher, force=force)
     if kind == "ezproxy":
         return scansci_pdf_ezproxy_login()
     if kind == "custom":

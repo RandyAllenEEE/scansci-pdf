@@ -384,7 +384,9 @@ API key 用于识别应用，全文访问取决于已开通的 API 权限及文�
 `scansci_pdf_login(kind="carsi", publisher="sage-cn")` 登录；之后下载会复用已保存会话，
 从文章页解析实际 `articleId` 并请求站点自身的 PDF 下载接口，无需反复开启浏览器。
 
-默认会话文件在 `<cache_dir>/carsi_cookies`，也可用 `carsi_cookie_dir` 指定独立目录的绝对路径。设置目录后，登录和下载从该目录写入及读取后续会话文件。`channel_status(kind="carsi")` 报告本地 Cookie 状态、文件年龄和是否满足旧 HTTP 路径的 24 小时本地门槛。出版商的会话、订阅及 PDF 下载结果仍需逐项验证。
+默认会话文件在 `<cache_dir>/carsi_cookies`，也可用 `carsi_cookie_dir` 指定独立目录的绝对路径。登录和下载使用同一目录。`scansci_pdf_channel_status(kind="carsi")` 报告本地 Cookie 状态和文件年龄。文件年龄仅供诊断。插件按 Cookie 自身的到期时间恢复会话，实际访问取决于出版商响应。
+
+IEEE 在后台优先使用已有会话尝试文章和 PDF。若站点明确要求机构登录，或需要手动刷新会话，调用 `scansci_pdf_login(kind="carsi", publisher="ieee", force=true)`，在可见浏览器完成统一身份认证。
 
 </details>
 
@@ -603,7 +605,7 @@ scansci-pdf config-cmd institutional_allow_self_signed true
 
 - 每个输出目录的 `.doi_index.json` 记录 `{file, source, strategy, ts}`；超过 `cache_ttl_hours` 视为过期自动重下。
 - 显式策略与缓存记录的策略不符时视为未命中重新下载，无需手动删缓存。
-- 下载进入机构阶段前自动校验 WebVPN 会话（HTTP 探测重定向），判定过期且 `auto_relogin=true` 时自动重登；CARSI 自带 24 小时新鲜度校验。
+- 下载进入机构阶段前自动校验 WebVPN 会话（HTTP 探测重定向），判定过期且 `auto_relogin=true` 时自动重登。CARSI 使用 Cookie 自身的有效期和出版商响应判断访问。
 - 与 ScanSci Find 闭环：`find` 产出候选 → `manifest` / `batch` 下载并写 `download_results.json` → `scansci-find reconcile` 回写候选状态。（Find 系命令需要可选的 scansci-find CLI：`pip install scansci-find`，未安装时用 search/verify/resolve-oa/build-queue 本地降级链。）
 
 </details>

@@ -1,13 +1,16 @@
 """CARSI must save verified IEEE access, including login pages and new tabs."""
 
 from types import SimpleNamespace
+from contextlib import contextmanager
 import json
 import os
 import time
 
 import pytest
+import requests
 
 from scansci_pdf import browser_login
+from scansci_pdf.sources.carsi import CARSIClient
 
 
 IEEE_BANNER = (
@@ -92,9 +95,154 @@ def test_carsi_custom_directory_shared_by_login_and_status(monkeypatch, tmp_path
     assert status["access_check"] == "not_performed"
     assert status["publishers"]["ieee"] == {
         "cookie_file": str(saved), "has_cookies": True, "cookie_state": "saved",
-        "cookie_age_hours": 25.0, "http_cookie_fresh": False,
+        "cookie_age_hours": 25.0,
     }
     assert status["publishers"]["sciencedirect"]["cookie_state"] == "missing"
+
+
+@pytest.fixture
+def old_ieee_session(tmp_path):
+    client = CARSIClient({"carsi_cookie_dir": str(tmp_path), "carsi_idp_name": "华中科技大学"})
+    path = tmp_path / "ieee.json"
+    now = time.time()
+    cookies = [
+        {"name": "past", "value": "test-only", "domain": "ieeexplore.ieee.org", "expires": now - 60},
+        {"name": "current", "value": "test-only", "domain": "ieeexplore.ieee.org", "expires": now + 7200,
+         "secure": True, "httpOnly": True, "sameSite": "Lax"},
+        {"name": "legacy", "value": "test-only", "domain": "ieeexplore.ieee.org"},
+    ]
+    path.write_text(json.dumps(cookies), encoding="utf-8")
+    old = now - 72 * 3600
+    os.utime(path, (old, old))
+    yield client, path
+    client.close()
+
+
+@pytest.mark.parametrize(("text", "reused"), [
+    (IEEE_BANNER, True),
+    ("IEEE Xplore public homepage. Institutional Sign In", False),
+])
+def test_ieee_old_cookie_file_uses_current_publisher_evidence(old_ieee_session, monkeypatch, text, reused):
+    client, _ = old_ieee_session
+    session = client._get_session("ieee")
+    requests_seen = []
+
+    def get(url, **kwargs):
+        requests_seen.append(url)
+        assert set(session.cookies.keys()) == {"legacy", "current"}
+        assert next(c for c in session.cookies if c.name == "current").secure
+        response = requests.Response()
+        response.status_code = 200
+        response.url = url
+        response._content = text.encode()
+        response._content_consumed = True
+        return response
+
+    opened = []
+    monkeypatch.setattr(session, "get", get)
+    monkeypatch.setattr(client, "_browser_login", lambda publisher: opened.append(publisher) or False)
+    assert client.login("ieee") is reused
+    assert requests_seen == ["https://ieeexplore.ieee.org/"]
+    assert opened == ([] if reused else ["ieee"])
+    assert client.cookie_status("ieee")["cookie_age_hours"] == 72
+
+
+def test_ieee_fetch_tries_requested_url_with_saved_session(old_ieee_session, monkeypatch):
+    client, _ = old_ieee_session
+    session = client._get_session("ieee")
+    pdf_url = "https://ieeexplore.ieee.org/stamp/stamp.jsp?arnumber=5339175"
+    expected = requests.Response()
+
+    def get(url, **kwargs):
+        assert url == pdf_url
+        assert set(session.cookies.keys()) == {"legacy", "current"}
+        return expected
+
+    monkeypatch.setattr(session, "get", get)
+    assert client.fetch(pdf_url) is expected
+
+
+@pytest.mark.parametrize(("article_text", "outcome"), [
+    (IEEE_BANNER, "pdf"),
+    ("IEEE Xplore. Sign in to download this article.", "login_required"),
+    ("Unable To Load Page", None),
+])
+def test_ieee_background_download_reuses_session_before_sign_in(
+    old_ieee_session, monkeypatch, tmp_path, article_text, outcome,
+):
+    from scansci_pdf import browser_backend, publisher_strategies
+
+    client, _ = old_ieee_session
+    client.config["browser_mode"] = "headless"
+    article_url = "https://ieeexplore.ieee.org/document/5339175"
+    pdf_url = "https://ieeexplore.ieee.org/stamp/stamp.jsp?arnumber=5339175"
+    restored = []
+    navigations = []
+
+    class Page(FakePage):
+        def on(self, event, handler):
+            assert event == "response"
+            self.handler = handler
+
+        def goto(self, url, **kwargs):
+            self.url = url
+            navigations.append(url)
+            if url == pdf_url and outcome == "pdf":
+                self.handler(SimpleNamespace(
+                    headers={"content-type": "application/pdf"}, url=url, status=200,
+                    body=lambda: b"%PDF-1.7\n" + b" " * 6000 + b"%%EOF",
+                ))
+
+        def title(self):
+            return "IEEE Xplore"
+
+        def evaluate(self, script):
+            return False
+
+        def content(self):
+            return ""
+
+    @contextmanager
+    def browser(config, publisher, *, viewport):
+        yield SimpleNamespace(add_cookies=restored.extend), Page(article_url, article_text)
+
+    monkeypatch.setattr(browser_backend, "is_available", lambda **kwargs: True)
+    monkeypatch.setattr(publisher_strategies, "_visible_browser", browser)
+    monkeypatch.setattr("scansci_pdf.sources.carsi.time.sleep", lambda seconds: None)
+    result = client.download_via_browser("10.1109/TPWRS.2009.2032231", article_url, tmp_path / "result.pdf")
+    assert navigations == [article_url, pdf_url]
+    assert {c["name"] for c in restored} == {"legacy", "current"}
+    current = next(c for c in restored if c["name"] == "current")
+    assert current["expires"] > time.time() and current["secure"] and current["sameSite"] == "Lax"
+    if outcome == "pdf":
+        assert result["success"] and result["source"] == "CARSI-Browser"
+    elif outcome == "login_required":
+        assert result["action"] == "login_required"
+    else:
+        assert result is None
+
+
+def test_mcp_carsi_force_renews_and_loads_replacement_cookies(monkeypatch, tmp_path):
+    from scansci_pdf import server
+
+    config = {"carsi_enabled": True, "carsi_idp_name": "Test University", "carsi_cookie_dir": str(tmp_path)}
+    monkeypatch.setattr(server, "load_config", lambda: config)
+    opened = []
+
+    def renew(self, publisher):
+        opened.append((self, publisher))
+        (tmp_path / "ieee.json").write_text(json.dumps([
+            {"name": "replacement", "value": "test-only", "domain": "ieeexplore.ieee.org"}
+        ]), encoding="utf-8")
+        return True
+
+    monkeypatch.setattr(CARSIClient, "_browser_login", renew)
+    monkeypatch.setattr(CARSIClient, "_validate_session", lambda *args: pytest.fail("forced login reused old session"))
+    assert json.loads(server.scansci_pdf_login(kind="carsi", publisher="ieee", force=True))["success"]
+    [(client, publisher)] = opened
+    assert publisher == "ieee"
+    assert set(client._get_session("ieee").cookies.keys()) == {"replacement"}
+    client.close()
 
 
 @pytest.mark.parametrize("text", [
