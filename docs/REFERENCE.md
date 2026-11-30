@@ -6,7 +6,11 @@
 
 Codex 技能默认把论文保存到当前对话工作目录的 `papers`，并给 MCP 传绝对 `output_dir`。MCP 的其他客户端省略该参数时使用已保存的全局输出目录。缓存命中会将经过验证的原文件复制到本次目标目录。普通批次、车道批次和文件清单均支持 `batch_id` 与 `resume`。
 
-Codex 插件共用 `<CODEX_HOME>/mcp/scansci-pdf/data` 保存配置、Cookie 和浏览器资料，环境变量 `SCANSCI_PDF_DATA_DIR` 可指定已有数据目录。每个插件版本使用私有 Python 环境。单项配置查询的 `origin` 表示 `default` 或 `saved`，`configured` 表示显式保存的非空值，`has_value` 包括生效的默认值。通道是否可用还需查看通道检测结果。配置保存经过跨进程锁和原子替换，损坏的配置会明确报告修复路径。
+Codex 插件共用 `<CODEX_HOME>/mcp/scansci-pdf/data` 保存配置、Cookie 和浏览器资料。每个插件版本使用私有 Python 环境。独立 CLI 默认读 `~/.scansci-pdf`。要与 Codex 共用设置，CLI 运行前将 `SCANSCI_PDF_DATA_DIR` 指向 Codex 的数据目录绝对路径。
+
+`scansci_pdf_config(key="…")` 的 `origin` 可以是 `saved`、`default`、`legacy`、`profile` 或 `unset`，分别表示已保存项、默认值、旧版浏览器设置推导、运行配置强制值或未知键。`configured` 表示配置文件里有非空值，`has_value` 同时考虑生效的默认值。传 `value=""` 可将字符串设置显式留空，传 `action="reset"` 可移除保存的覆盖值。CLI 可用 `scansci-pdf config-cmd <key> --reset`。
+
+保存经过跨进程锁和原子替换，只写本次指定的项，保留已有配置键。旧版本曾保存完整配置，因此旧文件里可能有当时的默认值。对希望随版本更新的项可逐项恢复默认。损坏的配置会报告文件路径。
 
   <img src="../assets/brand/scansci-pdf-icon.png" alt="ScanSci PDF" width="96" />
   <h1>ScanSci PDF</h1>
@@ -327,7 +331,7 @@ scansci-pdf sciverse-catalog --samples
 
 ### Elsevier API（推荐，无需浏览器）
 
-ScienceDirect / Cell Press 等 Elsevier 论文走 API 直接下载，速度从 15–30 秒降到 1–2 秒。Key 申请免费、个人邮箱即可：
+ScienceDirect / Cell Press 等 Elsevier 论文可通过已授权的 Article Retrieval API 获取。
 
 1. 访问 [Elsevier Developer Portal](https://dev.elsevier.com/) 创建应用，勾选 **ScienceDirect Article Retrieval**
 2. 配置 Key：`scansci_pdf_elsevier_setup`（MCP 会打开浏览器引导）或 `scansci_pdf_config(key="elsevier_api_key", value="...")`
@@ -339,14 +343,14 @@ scansci-pdf elsevier-setup --api-key YOUR_KEY
 scansci-pdf elsevier-check --doi 10.1016/j.example
 ```
 
-> **权益跟随出口 IP**：API key 的机构身份靠 key + 请求源 IP 一起判定。离校使用要经 `network_proxy` / `SCANSCI_PDF_PROXY` 走校园出口；回 403 `Requestor configuration settings insufficient` 或网页带 `CPE` 码，先核对出口 IP 是否在机构网段，不要直接归因于“学校没订阅”。工具忽略 `HTTP_PROXY` / `HTTPS_PROXY`。
+API key 用于识别应用，全文访问取决于已开通的 API 权限及文章权益。Elsevier 支持机构注册 IP 或官方签发的机构令牌等认证方式。若返回 403，按 DOI 核对接口权限、机构出口和订阅范围。`scansci_pdf_elsevier_setup(test=true)` 仅测试期刊元数据请求。 [Elsevier API 认证说明](https://dev.elsevier.com/tecdoc_api_authentication.html)
 
 <details>
 <summary><strong>Springer TDM（无需浏览器）</strong></summary>
 
 `10.1007` 的 Springer 论文走 Full Text API，交付 **JATS XML 全文**（非 PDF，同名 `.xml` 落在 PDF 目录旁）：
 
-1. 到 [dev.springernature.com](https://dev.springernature.com/) 免费注册，用 ORCID 关联机构
+1. 通过 [Springer Nature TDM](https://dev.springernature.com/docs/api-endpoints/fulltext-api/) 确认机构协议及 API 权限，再申请 Key
 2. 配置 `scansci_pdf_springer_setup` 或 `scansci_pdf_config(key="springer_api_key", value="...")`
 
 `scansci_pdf_springer_setup(test=true)` 会探测机构订阅与 TDM 权限：`entitled` / `not_entitled` / `invalid_key`；无权限时该车道自动让位给其他源。
@@ -379,6 +383,8 @@ scansci-pdf elsevier-check --doi 10.1016/j.example
 支持 sciencedirect、springer、wiley、ieee、tandfonline、nature 等，以及中文库 CNKI、万方、维普。SAGE 中国站首次使用
 `scansci_pdf_login(kind="carsi", publisher="sage-cn")` 登录；之后下载会复用已保存会话，
 从文章页解析实际 `articleId` 并请求站点自身的 PDF 下载接口，无需反复开启浏览器。
+
+默认会话文件在 `<cache_dir>/carsi_cookies`，也可用 `carsi_cookie_dir` 指定独立目录的绝对路径。设置目录后，登录和下载从该目录写入及读取后续会话文件。`channel_status(kind="carsi")` 报告本地 Cookie 状态、文件年龄和是否满足旧 HTTP 路径的 24 小时本地门槛。出版商的会话、订阅及 PDF 下载结果仍需逐项验证。
 
 </details>
 
@@ -676,9 +682,7 @@ Tier 5 (20s) ─ WebVPN / CARSI 机构代理
 | Sciverse 提示 403 / 权限不足 | Token 有效但账号缺少字段权限；换 Token 或联系 Sciverse 开通；可用 `scansci-pdf sciverse-search` 单独验证语义检索权限 |
 | Sciverse 提示 429 / 配额不足 | 等配额窗口重置；或 `scansci-pdf config-cmd sciverse_meta_search_enabled false` 关闭每次 search 的第二路请求 |
 | 检索结果没有 Sciverse 语义片段 | 未配置 Key 时属正常：`scansci-pdf check` 会提示，运行 `scansci-pdf sciverse-setup` 即可启用（不影响下载） |
-| Agent 说 Elsevier 需要 insttoken | 不需要：API key + 校园网出口即可（insttoken 仅拿不到校园出口时申请）；NOT_ENTITLED=未连校园网或学校未订阅，连网重试或转其他渠道 |
-| Elsevier 403 Requestor configuration settings insufficient | key 有效但 key+出口未配置全文：`scansci-pdf elsevier-check --doi <DOI>`——未走校园出口则配 `network_proxy`/`SCANSCI_PDF_PROXY`；已走校园出口则是机构未给 key 开 API 全文权限（找机构 Elsevier 管理员，insttoken 为替代路径） |
-| 新申请的 Elsevier key 一直 403 | 注册环节问题：机构邮箱注册 Elsevier 账号 + 校园网/学校 VPN 下创建 key（门户靠邮箱域 + 出口 IP 识别机构）；创建后当场 `scansci-pdf elsevier-check` 验证 |
+| Elsevier 返回 403 或 `NOT_ENTITLED` | 使用 `scansci-pdf elsevier-check --doi <DOI>` 比较请求出口，核对 API 权限、机构认证方式和具体文章的订阅权益 |
 | 10.1007 论文没走 Springer TDM | `scansci_pdf_springer_setup(test=true)` 确认权限；`not_entitled` 表示机构订阅未含 TDM 权利 |
 | 数据源全红 / 打不开 | Agent 里调 `scansci_pdf_diagnostics(check="network")`，给出针对性修复建议 |
 | 以前能下的站点突然 403 / 弹 Cloudflare | 先 `scansci-pdf browser-status` 看后端；`patchright` 启动失败时安装本机 Chrome 或运行 `patchright install chromium`，也可切 `config-cmd browser_backend camoufox`；ego-lite 需先开启 CDP 端口 |

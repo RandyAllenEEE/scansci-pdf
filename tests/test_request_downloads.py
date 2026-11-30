@@ -52,6 +52,9 @@ def test_config_origin_and_restart(isolated):
     config.update_config("browser_mode", "headless")
     changed = json.loads(server.scansci_pdf_config(key="browser_mode"))
     assert changed["origin"] == "saved" and changed["configured"]
+    assert config.read_saved_config() == {
+        "scihub_enabled": False, "email": "researcher@institution.edu", "browser_mode": "headless",
+    }
     cookie = config.DATA_DIR / "cache" / "session.json"
     cookie.parent.mkdir()
     cookie.write_text('{"session":"test-only"}', encoding="utf-8")
@@ -64,6 +67,65 @@ def test_config_origin_and_restart(isolated):
     )
     subprocess.run([sys.executable, "-B", "-c", code], env=env, check=True, capture_output=True)
     assert json.loads(cookie.read_text()) == {"session": "test-only"}
+
+
+def test_mcp_config_can_clear_reset_and_report_actual_value(isolated):
+    result = json.loads(server.scansci_pdf_config(key="carsi_enabled", value="true"))
+    assert result["success"] is True and result["value"] is True
+    assert json.loads(server.scansci_pdf_config(key="elsevier_api_key", value="test-only"))["value"] == "***"
+    assert json.loads(server.scansci_pdf_config(key="elsevier_api_key", value=""))["success"] is True
+    assert config.read_saved_config()["elsevier_api_key"] == ""
+    assert json.loads(server.scansci_pdf_config(key="elsevier_api_key"))["origin"] == "saved"
+    assert json.loads(server.scansci_pdf_config(key="elsevier_api_key", action="reset"))["success"] is True
+    assert json.loads(server.scansci_pdf_config(key="elsevier_api_key"))["origin"] == "default"
+    assert config.read_saved_config() == {"carsi_enabled": True}
+    assert json.loads(server.scansci_pdf_config(key="network_proxy", action="reset"))["requires_confirmation"]
+
+
+def test_config_validation_does_not_replace_prior_values(isolated):
+    config.save_config({"batch_workers": 4, "carsi_enabled": True})
+    expected = config.CONFIG_FILE.read_bytes()
+    for key, value in [("batch_workers", "99"), ("carsi_enabled", "typo"), ("host_concurrency", "[]")]:
+        assert json.loads(server.scansci_pdf_config(key=key, value=value))["success"] is False
+    assert config.CONFIG_FILE.read_bytes() == expected
+    caps = {"example.org": 2}
+    assert config.update_config("host_concurrency", json.dumps(caps))["host_concurrency"] == caps
+
+
+def test_unpaywall_health_requires_download_configuration(monkeypatch):
+    monkeypatch.setattr(server, "load_config", lambda: {"email": "scansci-pdf@example.invalid"})
+    monkeypatch.setattr(server, "fetch_json", lambda url, cfg: {"reachable": True})
+    monkeypatch.setattr(server, "check_tor_circuit", lambda cfg: True)
+    output = json.loads(server.scansci_pdf_health_check())
+    assert output["checks"]["unpaywall"]["status"] == "not_configured"
+    assert output["services"]["springer_tdm"] == "not_configured"
+
+
+def test_clear_download_cache_preserves_session_artifacts(tmp_path):
+    from scansci_pdf.cache import cache_clear, cache_set
+
+    cfg = {"cache_dir": str(tmp_path)}
+    cache_set("10.1000/paper", {"success": True}, cfg)
+    (tmp_path / ("d" * 32 + ".json")).write_text("{}")
+    session_files = [tmp_path / "publisher_cookies.json", tmp_path / "browser_state.json"]
+    for path in session_files:
+        path.write_text("[]")
+    assert cache_clear(None, cfg) == 2
+    assert set(tmp_path.iterdir()) == set(session_files)
+
+
+@pytest.mark.parametrize("route", [
+    {"strategy": "legal_only", "scihub_enabled": True},
+    {"strategy": "fastest", "scihub_enabled": False},
+])
+def test_download_failure_guidance_respects_authorized_sources(isolated, monkeypatch, route):
+    monkeypatch.setattr("scansci_pdf.citation.fetch_metadata", lambda *args: None)
+    monkeypatch.setattr(sources, "_run_tiers_parallel", lambda *args, **kwargs: None)
+    doi = "10.3390/en12010163"
+    result = sources.download(doi, str(isolated / "papers"), _validated=True, **route)
+    assert result["success"] is False
+    assert result["manual_url"] == f"https://doi.org/{doi}"
+    assert "sci-hub" not in json.dumps(result).lower()
 
 
 def test_config_updates_from_multiple_processes(isolated):
@@ -124,6 +186,7 @@ def test_legacy_config_keeps_background_default(isolated, legacy, expected):
     config.CONFIG_FILE.write_text(original, encoding="utf-8")
     effective = config.load_config()
     assert effective["browser_mode"] == expected
+    assert config.describe_config("browser_mode")["origin"] == ("legacy" if legacy else "default")
     assert request_config(effective)["browser_headless"] is True
     assert config.CONFIG_FILE.read_text(encoding="utf-8") == original
 

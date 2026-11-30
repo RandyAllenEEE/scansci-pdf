@@ -825,14 +825,9 @@ def test_sciverse_setup_invalid_token(monkeypatch):
 
 
 def test_config_reports_sciverse_unset_with_setup_hint(monkeypatch):
-    from scansci_pdf import server
+    from scansci_pdf import config, server
 
-    monkeypatch.setattr(server, "load_config", lambda: _config(sciverse_api_key=""))
-    monkeypatch.setattr(
-        server,
-        "scansci_pdf_config_get",
-        lambda: json.dumps({"sciverse_api_key": ""}),
-    )
+    monkeypatch.setattr(config, "read_saved_config", lambda: {})
     out = json.loads(server.scansci_pdf_config(key="sciverse_api_key"))
     assert out["configured"] is False
     assert out["value"] == "(unset)"
@@ -840,15 +835,9 @@ def test_config_reports_sciverse_unset_with_setup_hint(monkeypatch):
 
 
 def test_config_reports_sciverse_configured(monkeypatch):
-    from scansci_pdf import server
+    from scansci_pdf import config, server
 
-    monkeypatch.setattr(server, "load_config", lambda: _config())
-    monkeypatch.setattr(server, "read_saved_config", lambda: _config())
-    monkeypatch.setattr(
-        server,
-        "scansci_pdf_config_get",
-        lambda: json.dumps({"sciverse_api_key": "***"}),
-    )
+    monkeypatch.setattr(config, "read_saved_config", _config)
     out = json.loads(server.scansci_pdf_config(key="sciverse_api_key"))
     assert out["configured"] is True
     assert out["value"] == "***"

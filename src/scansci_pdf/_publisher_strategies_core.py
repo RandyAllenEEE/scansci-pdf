@@ -141,14 +141,13 @@ def _save_all_cookie_formats(
     config: dict[str, Any],
 ) -> None:
     """Save cookies in all formats: JSON, Netscape, publisher subset, + bridge to browser-engine."""
-    from .config import DATA_DIR
+    from .config import DATA_DIR, carsi_cookie_directory
     from .browser_cookies import cookies_to_netscape, _save_cookies_json
 
     cache_dir = Path(config.get("cache_dir", str(DATA_DIR / "cache")))
 
     # 1. Save full cookies to carsi_cookies/{publisher}.json
-    carsi_dir = cache_dir / "carsi_cookies"
-    carsi_dir.mkdir(parents=True, exist_ok=True)
+    carsi_dir = carsi_cookie_directory(config)
     cookie_data = [
         {"name": c.get("name", ""), "value": c.get("value", ""),
          "domain": c.get("domain", ""), "path": c.get("path", "/"),
@@ -156,10 +155,10 @@ def _save_all_cookie_formats(
          "httpOnly": c.get("httpOnly", False)}
         for c in cookies
     ]
-    (carsi_dir / f"{publisher.lower()}.json").write_text(
-        json.dumps(cookie_data, indent=2, ensure_ascii=False), encoding="utf-8")
+    _save_cookies_json(cookie_data, carsi_dir / f"{publisher.lower()}.json")
 
     # 2. Save Netscape format (for browser-engine import)
+    cache_dir.mkdir(parents=True, exist_ok=True)
     netscape_text = cookies_to_netscape(cookies)
     netscape_file = cache_dir / "publisher_cookies.txt"
     netscape_file.write_text(netscape_text, encoding="utf-8")
@@ -228,8 +227,8 @@ def _has_publisher_cookies(config: dict[str, Any]) -> bool:
         pass
     # Also check CARSI cookies
     try:
-        from .config import DATA_DIR
-        carsi_dir = Path(config.get("cache_dir", str(DATA_DIR / "cache"))) / "carsi_cookies"
+        from .config import carsi_cookie_directory
+        carsi_dir = carsi_cookie_directory(config)
         if carsi_dir.is_dir() and any(carsi_dir.glob("*.json")):
             return True
     except Exception:
@@ -240,7 +239,7 @@ def _has_publisher_cookies(config: dict[str, Any]) -> bool:
 def _inject_cookies_to_tab(tab_id: str, config: dict[str, Any], publisher: str) -> None:
     """Inject saved publisher + CARSI cookies into browser-engine session."""
     from .browser_engine import import_cookies
-    from .config import DATA_DIR
+    from .config import DATA_DIR, carsi_cookie_directory
     cache_dir = Path(config.get("cache_dir", str(DATA_DIR / "cache")))
     total = 0
 
@@ -253,8 +252,9 @@ def _inject_cookies_to_tab(tab_id: str, config: dict[str, Any], publisher: str) 
             pass
 
     # Import CARSI cookies
-    carsi_dir = cache_dir / "carsi_cookies"
+    carsi_dir = carsi_cookie_directory(config)
     if carsi_dir.is_dir():
+        cache_dir.mkdir(parents=True, exist_ok=True)
         for cf in carsi_dir.glob("*.json"):
             try:
                 # Convert JSON → Netscape format

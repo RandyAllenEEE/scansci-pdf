@@ -19,7 +19,7 @@ description: >
 
 Codex 技能默认把论文保存到当前对话工作目录的 `papers`，并给 MCP 传绝对 `output_dir`。MCP 的其他客户端省略该参数时使用已保存的全局输出目录。缓存命中会将经过验证的原文件复制到本次目标目录。普通批次、车道批次和文件清单均支持 `batch_id` 与 `resume`。
 
-Codex 插件共用 `<CODEX_HOME>/mcp/scansci-pdf/data` 保存配置、Cookie 和浏览器资料，环境变量 `SCANSCI_PDF_DATA_DIR` 可指定已有数据目录。每个插件版本使用私有 Python 环境。单项配置查询的 `origin` 表示 `default` 或 `saved`，`configured` 表示显式保存的非空值，`has_value` 包括生效的默认值。通道是否可用还需查看通道检测结果。配置保存经过跨进程锁和原子替换，损坏的配置会明确报告修复路径。
+Codex 插件共用 `<CODEX_HOME>/mcp/scansci-pdf/data` 保存配置、Cookie 和浏览器资料。独立 CLI 可通过 `SCANSCI_PDF_DATA_DIR` 指向同一数据目录。单项配置查询的 `origin` 表示值的来源。传 `value=""` 可显式留空字符串设置，传 `action="reset"` 可删除已保存的覆盖值。配置只写入本次指定的项，保留已有设置。通道可用性需结合通道状态和实际下载结果。
 
 
 
@@ -161,7 +161,7 @@ scansci-pdf 是一个 MCP 服务器，提供 **20 个高层工具**，覆盖学�
 
 **要点**：
 - 任何有机构账号的用户都能用，无需预配置 WebVPN/CARSI
-- Cookies 持久化，同一出版商登录一次即可
+- Cookie 可跨任务和重启复用，实际可用期由机构和出版商会话决定
 - 浏览器引擎默认 **patchright**（Playwright 兼容，驱动本机 Chrome）；可选 **camoufox**（反检测 Firefox）或 **ego-lite**（CDP 连接桌面浏览器）；出版社检测 TLS 指纹，Python HTTP 客户端即使带 cookies 也可能 403
 
 ### 流程 5：Elsevier API 快速通道（1-2 秒下载）
@@ -169,11 +169,11 @@ scansci-pdf 是一个 MCP 服务器，提供 **20 个高层工具**，覆盖学�
 ```
 1. scansci_pdf_elsevier_setup → 浏览器注册指引 → 复制 API Key
 2. scansci_pdf_config(key="elsevier_api_key", value="...")
-3. scansci_pdf_elsevier_setup(test=true) → 验证
-4. 后续 10.1016/ 开头 DOI 自动走 API 直接下载（无需 insttoken：校园网出口 + API key 即可）
+3. scansci_pdf_elsevier_setup(test=true) → 测试期刊元数据请求
+4. scansci-pdf elsevier-check --doi <DOI> → 验证指定文章的 API 请求权限
 ```
 
-**NOT_ENTITLED 含义**：未连校园网或学校未订阅该刊，不是缺 insttoken。
+遇到 `NOT_ENTITLED` 时核查该应用的 API 权限、请求的机构认证方式和具体文章的订阅权益。
 
 ### 流程 6：Sciverse 语义检索与元数据（可选，推荐）
 

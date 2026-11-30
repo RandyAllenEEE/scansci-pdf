@@ -12,7 +12,7 @@ try:
 except ModuleNotFoundError:  # mcp >= 2.0 renamed FastMCP to MCPServer
     from mcp.server.mcpserver import MCPServer as FastMCP
 
-from .config import load_config, save_config
+from .config import save_config
 from .institutional.config_adapter import ConfigAdapter
 from .institutional.fetcher import PaperFetcher
 
@@ -167,9 +167,7 @@ async def configure_school(school: str) -> str:
     if not matches:
         return f"No school matching '{school}' found. Run 'scansci-pdf schools' to list available schools."
 
-    config = load_config()
-    config["vpnsci_school"] = matches[0].name
-    save_config(config)
+    save_config({"vpnsci_school": matches[0].name})
 
     # Reset cached fetcher so it picks up new config
     global _fetcher

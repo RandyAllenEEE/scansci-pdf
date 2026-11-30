@@ -1,6 +1,9 @@
 """CARSI must save verified IEEE access, including login pages and new tabs."""
 
 from types import SimpleNamespace
+import json
+import os
+import time
 
 import pytest
 
@@ -23,7 +26,7 @@ class FakePage:
         return SimpleNamespace(inner_text=lambda **kwargs: self.text)
 
 
-def attempt_login(monkeypatch, tmp_path, pages, cookies=None, publisher="ieee"):
+def attempt_login(monkeypatch, tmp_path, pages, cookies=None, publisher="ieee", cookie_dir=None):
     cookies = cookies if cookies is not None else [
         {"name": "publisher-session", "value": "test-only", "domain": "ieeexplore.ieee.org", "path": "/"}
     ]
@@ -38,11 +41,11 @@ def attempt_login(monkeypatch, tmp_path, pages, cookies=None, publisher="ieee"):
     monkeypatch.setattr(browser_login, "open_login_browser", open_browser)
     result = browser_login.carsi_login(
         publisher,
-        {"cache_dir": str(tmp_path), "carsi_idp_name": "华中科技大学"},
+        {"cache_dir": str(tmp_path), "carsi_idp_name": "华中科技大学", "carsi_cookie_dir": cookie_dir},
         login_url=pages[0].url,
         domains=["ieeexplore.ieee.org"] if publisher == "ieee" else ["link.springer.com"],
     )
-    return result, tmp_path / "carsi_cookies" / f"{publisher}.json"
+    return result, (cookie_dir or tmp_path / "carsi_cookies") / f"{publisher}.json"
 
 
 @pytest.mark.parametrize("url", [
@@ -63,6 +66,35 @@ def test_carsi_detects_authenticated_popup(monkeypatch, tmp_path):
     result, saved = attempt_login(monkeypatch, tmp_path, pages)
     assert result is True
     assert saved.is_file()
+
+
+def test_carsi_custom_directory_shared_by_login_and_status(monkeypatch, tmp_path):
+    from scansci_pdf import server
+
+    cookie_dir = tmp_path / "sessions"
+    cookies = [
+        {"name": "session", "value": "test-only", "domain": "ieeexplore.ieee.org", "path": "/", "expires": -1}
+    ]
+    result, saved = attempt_login(
+        monkeypatch, tmp_path, [FakePage("https://ieeexplore.ieee.org/", IEEE_BANNER)],
+        cookies=cookies, cookie_dir=cookie_dir,
+    )
+    assert result is True
+    assert json.loads(saved.read_text(encoding="utf-8")) == cookies
+    old = time.time() - 25 * 3600
+    os.utime(saved, (old, old))
+    monkeypatch.setattr(server, "load_config", lambda: {
+        "carsi_enabled": True, "carsi_cookie_dir": str(cookie_dir), "cache_dir": str(tmp_path),
+    })
+    raw = server.scansci_pdf_channel_status(kind="carsi")
+    assert "test-only" not in raw
+    status = json.loads(raw)
+    assert status["access_check"] == "not_performed"
+    assert status["publishers"]["ieee"] == {
+        "cookie_file": str(saved), "has_cookies": True, "cookie_state": "saved",
+        "cookie_age_hours": 25.0, "http_cookie_fresh": False,
+    }
+    assert status["publishers"]["sciencedirect"]["cookie_state"] == "missing"
 
 
 @pytest.mark.parametrize("text", [

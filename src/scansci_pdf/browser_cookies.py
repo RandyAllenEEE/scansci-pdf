@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from .log import get_logger
+from .storage import atomic_write_json
 
 log = get_logger()
 
@@ -65,8 +66,7 @@ PUBLISHER_LOGIN_URLS = {
 
 
 def _save_cookies_json(cookies: list[dict[str, Any]], output_path: Path) -> None:
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(json.dumps(cookies, indent=2, ensure_ascii=False), encoding="utf-8")
+    atomic_write_json(output_path, cookies)
 
 
 def cookies_to_netscape(cookies: list[dict[str, Any]]) -> str:
@@ -230,9 +230,13 @@ def load_saved_cookies(config: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _is_cookie_valid(cookie: dict[str, Any], now: float | None = None) -> bool:
-    """Check if a cookie is not expired. expires=0 means session cookie (always valid)."""
+    """Check the local expiry. Zero and negative expiry represent session cookies."""
     expires = cookie.get("expires", 0)
-    if not expires or expires == 0:
+    if expires is None or expires == "":
+        return True
+    if not isinstance(expires, (int, float)):
+        return False
+    if expires <= 0:
         return True
     if now is None:
         now = time.time()

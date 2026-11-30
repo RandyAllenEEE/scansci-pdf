@@ -318,9 +318,8 @@ def setup_school(
     """Configure institutional access (WebVPN/EZproxy/CARSI)."""
     from .config import load_config, save_config
 
-    config = load_config()
-
     if show:
+        config = load_config()
         print(f"  School:           {config.get('vpnsci_school', '(not set)')}")
         print(f"  WebVPN base URL:  {config.get('vpnsci_base_url', '(not set)')}")
         print(f"  EZproxy URL:      {config.get('ezproxy_login_url', '(not set)')}")
@@ -349,9 +348,7 @@ def setup_school(
         raise typer.Exit(1)
 
     chosen = matches[0]
-    config["vpnsci_school"] = chosen.name
-    config["vpnsci_base_url"] = chosen.host
-    save_config(config)
+    save_config({"vpnsci_school": chosen.name, "vpnsci_base_url": chosen.host})
     print(f"  Configured: {chosen.name}")
     print(f"  Type:       {chosen.school_type}")
     print(f"  Gateway:    {chosen.host}")
@@ -1602,34 +1599,30 @@ def manifest_cmd(
 @app.command("config-cmd")
 def config_show(
     key: str = typer.Argument("", help="Config key to show/set"),
-    value: str = typer.Argument("", help="Value to set"),
+    value: str | None = typer.Argument(None, help="Value to set"),
+    reset: bool = typer.Option(False, "--reset", help="Remove this saved override"),
 ) -> None:
     """Show or set configuration values."""
-    from .config import load_config, save_config, update_config
-
-    config = load_config()
+    from .config import get_config_safe, mask_config_value, reset_config, update_config
 
     if not key:
-        # Show all config
-        for k, v in sorted(config.items()):
-            if "key" in k.lower() or "token" in k.lower() or "secret" in k.lower() or "password" in k.lower():
-                v = "***" if v else "(not set)"
+        if reset or value is not None:
+            raise typer.BadParameter("A config key is required.")
+        for k, v in sorted(get_config_safe().items()):
             print(f"  {k:30s} = {v}")
         return
 
-    if not value:
-        v = config.get(key, "(not set)")
-        if "key" in key.lower() or "token" in key.lower():
-            v = "***" if v and v != "(not set)" else "(not set)"
-        print(f"  {key} = {v}")
+    if value is None and not reset:
+        print(f"  {key} = {get_config_safe().get(key, '(not set)')}")
         return
 
-    # Use update_config for proper type coercion and validation
+    if reset and value is not None:
+        raise typer.BadParameter("Use --reset without a value.")
     try:
-        update_config(key, value)
-        print(f"  Set {key} = {value}")
+        config = reset_config(key) if reset else update_config(key, value)
     except ValueError as e:
-        print(f"  Error: {e}")
+        raise typer.BadParameter(str(e)) from None
+    print(f"  {key} = {mask_config_value(key, config.get(key))}")
 
 
 def main() -> None:

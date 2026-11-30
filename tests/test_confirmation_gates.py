@@ -24,7 +24,11 @@ def _json(payload: str) -> dict:
 def applied(monkeypatch):
     """Capture config writes instead of touching the real config file."""
     calls: list[tuple[str, str]] = []
-    monkeypatch.setattr(server, "update_config", lambda key, value: calls.append((key, value)))
+    def update(key, value):
+        calls.append((key, value))
+        return {key: value}
+
+    monkeypatch.setattr(server, "update_config", update)
     return calls
 
 

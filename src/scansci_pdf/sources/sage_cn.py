@@ -10,7 +10,7 @@ from typing import Any
 
 import requests
 
-from ..config import DATA_DIR
+from ..config import DATA_DIR, carsi_cookie_directory
 from ..log import get_logger
 from ..network import USER_AGENT
 from ..pdf_utils import _response_looks_pdf, is_pdf_file
@@ -41,9 +41,10 @@ def extract_article_id(html: str, doi: str) -> str:
 
 def _cookie_files(config: dict[str, Any]) -> list[Path]:
     cache_dir = Path(config.get("cache_dir", str(DATA_DIR / "cache")))
+    carsi_dir = carsi_cookie_directory(config)
     return [
-        cache_dir / "carsi_cookies" / "sage-cn.json",
-        cache_dir / "carsi_cookies" / "sage.json",
+        carsi_dir / "sage-cn.json",
+        carsi_dir / "sage.json",
         cache_dir / "publisher_cookies.json",
     ]
 

@@ -54,7 +54,7 @@ def _ensure_email(config: dict):
         console.print("[yellow]Email not configured (needed for Unpaywall OA detection).[/yellow]")
         email = typer.prompt("Enter your email address")
         config["email"] = email
-        save_config(config)
+        save_config({"email": email})
         console.print(f"[green]Email saved: {email}[/green]")
 
 
@@ -214,7 +214,7 @@ def _resolve_subscription_institution(
 
     cfg["carsi_enabled"] = True
     cfg["carsi_idp_name"] = value
-    save_config(cfg)
+    save_config({"carsi_enabled": True, "carsi_idp_name": value})
     return value
 
 
@@ -269,7 +269,7 @@ def setup(
 ):
     """One-step environment setup for institutional paper downloads."""
     cfg = load_config()
-    changed = False
+    updates = {}
     school_entry = None
 
     has_setter = any([school, email, output_dir, federated_school]) or not federated
@@ -280,38 +280,34 @@ def setup(
 
     if school:
         try:
-            school_entry = _apply_school_config(cfg, school)
+            school_entry = _apply_school_config(updates, school)
         except ValueError as exc:
             console.print(f"[red]{exc}[/red]")
             raise typer.Exit(1) from exc
-        changed = True
 
     if email:
-        cfg["email"] = email
-        changed = True
+        updates["email"] = email
 
     if output_dir:
-        cfg["output_dir"] = output_dir
-        changed = True
+        updates["output_dir"] = output_dir
 
+    cfg.update(updates)
     if federated and (school or federated_school or cfg.get("instsci_school", "")):
-        cfg["carsi_enabled"] = True
+        updates["carsi_enabled"] = True
         if federated_school:
-            cfg["carsi_idp_name"] = federated_school
+            updates["carsi_idp_name"] = federated_school
         elif school_entry is not None:
-            cfg["carsi_idp_name"] = school_entry.name
+            updates["carsi_idp_name"] = school_entry.name
         elif cfg.get("instsci_school", "") and not cfg.get("carsi_idp_name", ""):
-            cfg["carsi_idp_name"] = cfg.get("instsci_school", "")
-        changed = True
+            updates["carsi_idp_name"] = cfg["instsci_school"]
     elif not federated:
-        cfg["carsi_enabled"] = False
-        changed = True
+        updates["carsi_enabled"] = False
 
+    cfg.update(updates)
     for d in [cfg.get("output_dir", ""), cfg.get("cache_dir", ""), cfg.get("carsi_cookie_dir", "")]:
         if d:
             Path(d).mkdir(parents=True, exist_ok=True)
-    if changed:
-        save_config(cfg)
+    save_config(updates)
 
     ready = bool(cfg.get("instsci_school", "") and _access_url(cfg) and ((not cfg.get("carsi_enabled", False)) or cfg.get("carsi_idp_name", "")))
     if ready:
@@ -1166,29 +1162,24 @@ def config_cmd(
     set_carsi_school: str = typer.Option("", "--carsi-school", help="Legacy federated school option.", hidden=True),
 ):
     """View or update configuration."""
-    cfg = load_config()
-    changed = False
+    updates = {}
 
     if set_email:
-        cfg["email"] = set_email
-        changed = True
+        updates["email"] = set_email
         console.print(f"[green]Email set to: {set_email}[/green]")
 
     if set_output:
-        cfg["output_dir"] = set_output
-        changed = True
+        updates["output_dir"] = set_output
         console.print(f"[green]Output dir set to: {set_output}[/green]")
 
     access_url = set_access_url or set_webvpn_url
     if access_url:
-        cfg["instsci_base_url"] = access_url.rstrip("/")
-        changed = True
+        updates["instsci_base_url"] = access_url.rstrip("/")
         console.print(f"[green]Institutional access URL set to: {access_url}[/green]")
 
     if set_school:
         try:
-            entry = _apply_school_config(cfg, set_school)
-            changed = True
+            entry = _apply_school_config(updates, set_school)
             type_label = _school_type_label(entry.school_type)
             console.print(f"[green]School set to: {entry.name} ({type_label}, {entry.host})[/green]")
             if entry.school_type == "easyconnect":
@@ -1201,23 +1192,19 @@ def config_cmd(
 
     connector_url = set_connector_url or set_proxy_url
     if connector_url:
-        cfg["network_proxy"] = connector_url
-        changed = True
+        updates["network_proxy"] = connector_url
         console.print(f"[green]Connector URL set to: {connector_url}[/green]")
 
     if set_elsevier_key:
-        cfg["elsevier_api_key"] = set_elsevier_key
-        changed = True
+        updates["elsevier_api_key"] = set_elsevier_key
         console.print("[green]Elsevier API key saved.[/green]")
 
     if set_elsevier_token:
-        cfg["elsevier_insttoken"] = set_elsevier_token
-        changed = True
+        updates["elsevier_insttoken"] = set_elsevier_token
         console.print("[green]Elsevier institutional token saved.[/green]")
 
     if set_flaresolverr:
-        cfg["flaresolverr_url"] = set_flaresolverr.rstrip("/")
-        changed = True
+        updates["flaresolverr_url"] = set_flaresolverr.rstrip("/")
         console.print(f"[green]FlareSolverr URL set to: {set_flaresolverr}[/green]")
 
     federated_enable = set_federated_enable or set_carsi_enable
@@ -1225,45 +1212,38 @@ def config_cmd(
     federated_school = set_federated_school or set_carsi_school
 
     if federated_enable:
-        cfg["carsi_enabled"] = True
-        changed = True
+        updates["carsi_enabled"] = True
         console.print("[green]Federated institutional auth enabled.[/green]")
 
     if federated_disable:
-        cfg["carsi_enabled"] = False
-        changed = True
+        updates["carsi_enabled"] = False
         console.print("[yellow]Federated institutional auth disabled.[/yellow]")
 
     if federated_school:
-        cfg["carsi_idp_name"] = federated_school
-        changed = True
+        updates["carsi_idp_name"] = federated_school
         console.print(f"[green]Federated login school set to: {federated_school}[/green]")
 
     if set_static_proxy:
-        cfg["browser_static_proxy"] = set_static_proxy
-        changed = True
+        updates["browser_static_proxy"] = set_static_proxy
         console.print(f"[green]Browser static proxy set to: {set_static_proxy}[/green]")
 
     if set_proxy_pool:
-        cfg["proxy_pool"] = set_proxy_pool
-        changed = True
+        updates["proxy_pool"] = set_proxy_pool
         from scansci_pdf.config import parse_proxy_pool
         parsed = parse_proxy_pool(set_proxy_pool)
         console.print(f"[green]Proxy rotation pool: {len(parsed)} proxies ({', '.join(parsed)})[/green]")
 
     if set_remote_port >= 0:
-        cfg["remote_assist_port"] = set_remote_port
-        changed = True
+        updates["remote_assist_port"] = set_remote_port
         status = f"port {set_remote_port}" if set_remote_port > 0 else "disabled"
         console.print(f"[green]Remote assist: {status}[/green]")
 
     if set_max_workers >= 1:
-        cfg["max_browser_workers"] = set_max_workers
-        changed = True
+        updates["max_browser_workers"] = set_max_workers
         console.print(f"[green]Max browser workers set to: {set_max_workers}[/green]")
 
-    if changed:
-        save_config(cfg)
+    save_config(updates)
+    cfg = load_config()
 
     has_setter = any([set_email, set_output, set_access_url, set_webvpn_url, set_school,
                       set_connector_url, set_proxy_url,
@@ -1386,18 +1366,18 @@ def elsevier_setup(
 
     Get a free key at: https://dev.elsevier.com/
     """
-    cfg = load_config()
-
+    updates = {}
     if api_key:
-        cfg["elsevier_api_key"] = api_key
-        save_config(cfg)
-        console.print("[green]Elsevier API key saved.[/green]")
-
+        updates["elsevier_api_key"] = api_key
     if inst_token:
-        cfg["elsevier_insttoken"] = inst_token
-        save_config(cfg)
+        updates["elsevier_insttoken"] = inst_token
+    save_config(updates)
+    if api_key:
+        console.print("[green]Elsevier API key saved.[/green]")
+    if inst_token:
         console.print("[green]Elsevier institutional token saved.[/green]")
 
+    cfg = load_config()
     key = cfg.get("elsevier_api_key", "")
     if not key:
         console.print("[yellow]No Elsevier API key configured.[/yellow]")

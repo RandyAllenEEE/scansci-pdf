@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 from pathlib import Path
@@ -187,13 +188,13 @@ def _apply_compliance_profile(config: dict[str, Any]) -> dict[str, Any]:
 
 
 def load_config() -> dict[str, Any]:
-    config = DEFAULT_CONFIG.copy()
-    saved = read_saved_config()
-    config.update(saved)
+    return _effective_config(read_saved_config())
+
+
+def _effective_config(saved: dict[str, Any]) -> dict[str, Any]:
+    config = {**DEFAULT_CONFIG, **saved}
     if "browser_mode" not in saved and saved.get("browser_headless") is True:
         config["browser_mode"] = "headless"
-    for key, value in DEFAULT_CONFIG.items():
-        config.setdefault(key, value)
     return _apply_compliance_profile(config)
 
 
@@ -209,6 +210,11 @@ def read_saved_config() -> dict[str, Any]:
         raise ValueError(f"Cannot read configuration {CONFIG_FILE}: {exc}. Repair this file before saving settings.") from exc
 
 
+def carsi_cookie_directory(config: dict[str, Any]) -> Path:
+    directory = config.get("carsi_cookie_dir")
+    return Path(directory) if directory else Path(config.get("cache_dir", DATA_DIR / "cache")) / "carsi_cookies"
+
+
 def _save_config_unlocked(config: dict[str, Any]) -> None:
     # `profile` is derived from the process environment, never persisted: the
     # same config file may be used by the full package and the Qoder edition.
@@ -216,9 +222,31 @@ def _save_config_unlocked(config: dict[str, Any]) -> None:
     atomic_write_json(CONFIG_FILE, persisted)
 
 
-def save_config(config: dict[str, Any]) -> None:
+def _check_writable_key(key: str) -> None:
+    profile = active_profile()
+    if key == "profile" or key in _COMPLIANCE_PROFILES.get(profile, {}):
+        raise ValueError(f"Config key '{key}' is locked by the '{profile}' compliance profile")
+
+
+def save_config(updates: dict[str, Any]) -> None:
+    """Merge explicit, already typed updates into the saved overrides."""
+    if not updates:
+        return
+    for key in updates:
+        _check_writable_key(key)
     with file_lock(CONFIG_FILE.with_suffix(".lock")):
-        _save_config_unlocked(config)
+        _save_config_unlocked({**read_saved_config(), **updates})
+
+
+def reset_config(key: str) -> dict[str, Any]:
+    """Remove a saved override and return the resulting effective configuration."""
+    _check_writable_key(key)
+    with file_lock(CONFIG_FILE.with_suffix(".lock")):
+        saved = read_saved_config()
+        if key in saved:
+            del saved[key]
+            _save_config_unlocked(saved)
+        return _effective_config(saved)
 
 
 _VALIDATION_RULES: dict[str, tuple[type, Any, Any]] = {
@@ -241,21 +269,16 @@ _VALID_STRATEGIES = frozenset({"fastest", "scihub_first", "scihub_only", "grey_o
 
 
 def update_config(key: str, value: str) -> dict[str, Any]:
+    _check_writable_key(key)
     with file_lock(CONFIG_FILE.with_suffix(".lock")):
-        return _update_config_unlocked(key, value)
+        saved = read_saved_config()
+        saved[key] = _parse_config_value(key, value, saved)
+        _save_config_unlocked(saved)
+        return _effective_config(saved)
 
 
-def _update_config_unlocked(key: str, value: str) -> dict[str, Any]:
+def _parse_config_value(key: str, value: str, saved: dict[str, Any]) -> Any:
     import warnings as _warnings
-
-    config = load_config()
-
-    locked = _COMPLIANCE_PROFILES.get(active_profile(), {})
-    if key in locked:
-        raise ValueError(
-            f"Config key '{key}' is locked by the '{active_profile()}' compliance "
-            f"profile (forced to {locked[key]!r})"
-        )
 
     # Validate: warn on unknown keys
     if key not in DEFAULT_CONFIG:
@@ -265,58 +288,73 @@ def _update_config_unlocked(key: str, value: str) -> dict[str, Any]:
             stacklevel=2,
         )
 
-    # Special handling for download_strategy
     if key == "download_strategy":
-        value_lower = value.lower().strip()
-        if value_lower not in _VALID_STRATEGIES:
-            raise ValueError(
-                f"Invalid download_strategy '{value}'. Valid options: {', '.join(sorted(_VALID_STRATEGIES))}"
-            )
-        config[key] = value_lower
-        _save_config_unlocked(config)
-        return config
+        value = value.strip().lower()
+        if value not in _VALID_STRATEGIES:
+            raise ValueError(f"download_strategy must be one of: {', '.join(sorted(_VALID_STRATEGIES))}")
+        return value
 
-    if key == "browser_mode" and value not in ("", "auto", "headless", "headed"):
-        raise ValueError("browser_mode must be auto, headless, or headed")
+    if key == "browser_mode":
+        value = value.strip().lower()
+        if value not in ("auto", "headless", "headed"):
+            raise ValueError("browser_mode must be auto, headless, or headed")
+        return value
 
-    if key in config:
-        old_type = type(config[key])
-        if old_type == bool:
-            config[key] = value.lower() in ("true", "1", "yes")
-        elif old_type == int:
-            try:
-                config[key] = int(value)
-            except ValueError:
-                raise ValueError(f"Invalid integer value for '{key}': '{value}'")
-        elif old_type == float:
-            try:
-                config[key] = float(value)
-            except ValueError:
-                raise ValueError(f"Invalid float value for '{key}': '{value}'")
-        elif old_type == list:
-            # Try JSON parse for list values (e.g. scihub_domains)
-            try:
-                parsed = json.loads(value)
-                if isinstance(parsed, list):
-                    config[key] = parsed
-                else:
-                    raise ValueError(f"Expected a JSON list for '{key}', got {type(parsed).__name__}")
-            except json.JSONDecodeError:
-                raise ValueError(
-                    f"Invalid list value for '{key}'. Use JSON format, e.g.: '[\"https://sci-hub.vg\",\"https://sci-hub.al\"]'"
-                )
-        else:
-            config[key] = value
-    else:
-        config[key] = value
+    expected = type(DEFAULT_CONFIG.get(key, saved.get(key, "")))
+    parsed: Any = value
+    if expected is bool:
+        normalized = value.strip().lower()
+        if normalized not in ("true", "false", "1", "0", "yes", "no"):
+            raise ValueError(f"Expected a boolean for '{key}' (true or false)")
+        parsed = normalized in ("true", "1", "yes")
+    elif expected in (int, float):
+        try:
+            parsed = expected(value)
+        except ValueError:
+            raise ValueError(f"Expected a {expected.__name__} for '{key}'") from None
+        if expected is float and not math.isfinite(parsed):
+            raise ValueError(f"Expected a finite number for '{key}'")
+    elif expected in (list, dict):
+        try:
+            parsed = json.loads(value)
+        except json.JSONDecodeError:
+            raise ValueError(f"Expected a JSON {expected.__name__} for '{key}'") from None
+        if not isinstance(parsed, expected):
+            raise ValueError(f"Expected a JSON {expected.__name__} for '{key}'")
+    elif key in ("output_dir", "cache_dir") and not value.strip():
+        raise ValueError(f"'{key}' needs a directory path. Reset the key to restore its default.")
 
     if key in _VALIDATION_RULES:
         _, min_val, max_val = _VALIDATION_RULES[key]
-        if config[key] < min_val or config[key] > max_val:
-            config[key] = DEFAULT_CONFIG[key]
+        if not min_val <= parsed <= max_val:
+            raise ValueError(f"'{key}' must be between {min_val} and {max_val}")
+    return parsed
 
-    _save_config_unlocked(config)
-    return config
+
+def describe_config(key: str) -> dict[str, Any]:
+    saved = read_saved_config()
+    effective = _effective_config(saved)
+    if key == "profile" or key in _COMPLIANCE_PROFILES.get(effective["profile"], {}):
+        origin = "profile"
+    elif key in saved:
+        origin = "saved"
+    elif key == "browser_mode" and saved.get("browser_headless") is True:
+        origin = "legacy"
+    else:
+        origin = "default" if key in DEFAULT_CONFIG else "unset"
+    has_value = effective.get(key) not in (None, "")
+    return {
+        "key": key,
+        "value": (
+            mask_config_value(key, effective[key])
+            if key in effective and (has_value or key not in SENSITIVE_KEYS)
+            else "(unset)"
+        ),
+        "configured": key in saved and saved[key] not in (None, ""),
+        "origin": origin,
+        "has_value": has_value,
+        "default": mask_config_value(key, DEFAULT_CONFIG.get(key)),
+    }
 
 
 SENSITIVE_KEYS = [

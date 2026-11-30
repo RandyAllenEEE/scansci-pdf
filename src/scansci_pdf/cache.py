@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import time
 from pathlib import Path
 from typing import Any
+
+_RESULT_FILE = re.compile(r"(?:[0-9a-f]{24}|[0-9a-f]{32})\.json")
 
 
 def cache_key(identifier: str) -> str:
@@ -56,7 +59,8 @@ def cache_clear(identifier: str | None, config: dict[str, Any]) -> int:
             return 1
         return 0
     count = 0
-    for f in cache_dir.glob("*.json"):
-        f.unlink()
-        count += 1
+    for path in cache_dir.glob("*.json"):
+        if _RESULT_FILE.fullmatch(path.name) and path.is_file():
+            path.unlink(missing_ok=True)
+            count += 1
     return count

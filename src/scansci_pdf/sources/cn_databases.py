@@ -36,7 +36,7 @@ from ..chinese import (
     resolve_chinese_doi,
     response_text,
 )
-from ..config import DATA_DIR
+from ..config import DATA_DIR, carsi_cookie_directory
 from ..log import get_logger
 from ..network import CHROME_UA, proxy_dict, request_timeout, select_proxy_for_url
 from ..pdf_utils import is_pdf_file, success
@@ -98,7 +98,7 @@ def _load_saved_cookies(session: requests.Session, config: dict[str, Any]) -> in
     publisher_file = cache_dir / "publisher_cookies.json"
     if publisher_file.exists():
         files.append(publisher_file)
-    carsi_dir = cache_dir / "carsi_cookies"
+    carsi_dir = carsi_cookie_directory(config)
     if carsi_dir.is_dir():
         files.extend(sorted(carsi_dir.glob("*.json")))
     loaded = 0
@@ -131,9 +131,7 @@ def _ensure_cn_login(database: str, config: dict[str, Any]) -> bool:
     except ImportError:
         return False
 
-    cache_dir = Path(config.get("cache_dir", str(DATA_DIR / "cache"))) / "carsi_cookies"
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    cookie_file = cache_dir / f"{database}.json"
+    cookie_file = carsi_cookie_directory(config) / f"{database}.json"
     domains = info["domains"]
 
     def _detect(context: Any, page: Any) -> bool:

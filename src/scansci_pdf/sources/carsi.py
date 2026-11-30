@@ -18,7 +18,8 @@ from urllib.parse import urlparse
 
 import requests
 
-from ..config import DATA_DIR
+from ..browser_cookies import _is_cookie_valid
+from ..config import DATA_DIR, carsi_cookie_directory
 from ..log import get_logger
 from ..publisher_strategies import (
     _IDP_MAP,
@@ -34,6 +35,7 @@ log = get_logger()
 _PUBLISHER_CONFIGS_FILE = DATA_DIR / "publisher_carsi.json"
 _PKG_DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 _PKG_PUBLISHER_CONFIGS_FILE = _PKG_DATA_DIR / "publisher_carsi.json"
+_HTTP_COOKIE_MAX_AGE_HOURS = 24
 
 
 @dataclass
@@ -79,11 +81,35 @@ class CARSIClient:
         self.config = config
         self._sessions: dict[str, requests.Session] = {}
         self._publisher_configs = _load_publisher_configs()
-        self._cookie_dir = Path(config.get("cache_dir", str(DATA_DIR / "cache"))) / "carsi_cookies"
-        self._cookie_dir.mkdir(parents=True, exist_ok=True)
+        self._cookie_dir = carsi_cookie_directory(config)
 
     def _cookie_path(self, publisher: str) -> Path:
         return self._cookie_dir / f"{publisher}.json"
+
+    def cookie_status(self, publisher: str) -> dict[str, Any]:
+        """Inspect the local file without contacting the publisher."""
+        path = self._cookie_path(publisher)
+        result: dict[str, Any] = {"cookie_file": str(path), "has_cookies": False, "cookie_state": "missing"}
+        try:
+            now = time.time()
+            age = max(0.0, (now - path.stat().st_mtime) / 3600)
+            result.update(has_cookies=True, cookie_age_hours=round(age, 2), http_cookie_fresh=age <= _HTTP_COOKIE_MAX_AGE_HOURS)
+            cookies = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(cookies, list) or not cookies:
+                result["cookie_state"] = "invalid"
+            elif any(
+                isinstance(cookie, dict) and cookie.get("name") and cookie.get("domain")
+                and "value" in cookie and _is_cookie_valid(cookie, now)
+                for cookie in cookies
+            ):
+                result["cookie_state"] = "saved"
+            else:
+                result["cookie_state"] = "unusable"
+        except FileNotFoundError:
+            result = {"cookie_file": str(path), "has_cookies": False, "cookie_state": "missing"}
+        except (OSError, ValueError, TypeError):
+            result["cookie_state"] = "invalid"
+        return result
 
     def _get_session(self, publisher: str) -> requests.Session:
         if publisher not in self._sessions:
@@ -489,11 +515,11 @@ class CARSIClient:
             return False
         sess = self._get_session(publisher)
 
-        # Check cookie file freshness — accept if < 24h old
+        # This local freshness window is separate from publisher entitlement.
         cookie_file = self._cookie_path(publisher)
         try:
             age_hours = (time.time() - os.path.getmtime(cookie_file)) / 3600
-            if age_hours > 24:
+            if age_hours > _HTTP_COOKIE_MAX_AGE_HOURS:
                 log.info(f"   [CARSI] Cookies for {publisher} expired ({age_hours:.1f}h old)")
                 return False
         except OSError:
@@ -544,6 +570,7 @@ class CARSIClient:
             try:
                 import shutil
                 import sqlite3
+                self._cookie_dir.mkdir(parents=True, exist_ok=True)
                 tmp_cookie = self._cookie_dir / "chrome_cookies_tmp.db"
                 shutil.copy2(cookie_path, tmp_cookie)
 

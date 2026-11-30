@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from ..cache import cache_get, cache_set
-from ..config import DATA_DIR, GREY_STRATEGIES, is_legal_only_profile, load_config
+from ..config import DATA_DIR, GREY_STRATEGIES, is_legal_only_profile, load_config, mask_config_value
 from ..identifiers import is_arxiv_identifier, is_chinese_doi, normalize_doi, safe_filename
 from ..log import get_logger
 from ..pdf_utils import fail
@@ -1213,7 +1213,9 @@ def _download_impl(
                 return result
 
     # Build actionable guidance based on what was tried
-    guidance = _build_failure_guidance(doi, config)
+    allow_grey = config.get("scihub_enabled", True) and config.get("download_strategy") != "legal_only"
+    manual_url = f"https://sci-hub.ru/{doi}" if allow_grey else f"https://doi.org/{doi}"
+    guidance = _build_failure_guidance(doi, config, allow_grey=allow_grey)
 
     # Check if browser strategy detected a specific error
     try:
@@ -1231,7 +1233,7 @@ def _download_impl(
                 error_type, error_action = "paywall", "login_required"
                 break
 
-    hint: dict[str, Any] = {"manual_url": f"https://sci-hub.ru/{doi}", "guidance": guidance}
+    hint: dict[str, Any] = {"manual_url": manual_url, "guidance": guidance}
 
     reason = "no PDF found"
     if error_type == "paywall":
@@ -1287,7 +1289,7 @@ def _download_impl(
     return result
 
 
-def _build_failure_guidance(doi: str, config: dict[str, Any]) -> list[str]:
+def _build_failure_guidance(doi: str, config: dict[str, Any], *, allow_grey: bool) -> list[str]:
     """Build actionable guidance when all download sources fail."""
     import os
     tips = []
@@ -1325,31 +1327,33 @@ def _build_failure_guidance(doi: str, config: dict[str, Any]) -> list[str]:
     env_proxy = os.environ.get("SCANSCI_PDF_PROXY", "")
 
     if cfg_proxy or env_proxy:
-        active = env_proxy or cfg_proxy
-        tips.append(f"当前代理: {active} — 如果 Sci-Hub 仍不通，尝试更换代理地址")
+        active = mask_config_value("network_proxy", env_proxy or cfg_proxy)
+        tips.append(f"当前代理: {active}")
     else:
         # Check if system has proxy that scansci-pdf ignores
         sys_proxy = os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY") or ""
         if sys_proxy:
-            tips.append(f"检测到系统代理 {sys_proxy}，但 scansci-pdf 未使用")
-            tips.append(f"→ 运行: scansci-pdf config_set network_proxy \"{sys_proxy}\"")
+            tips.append("检测到系统代理。若要使用，运行 scansci-pdf config-cmd network_proxy <代理地址>")
         else:
             tips.append("未配置代理 — 如果网络受限，运行: scansci-pdf config_set network_proxy \"socks5://127.0.0.1:1080\"")
 
-    # Check Tor
-    try:
-        from ..tor import check_tor_circuit
-        if not check_tor_circuit(config):
-            tips.append("Tor 未运行 → 运行: scansci-pdf tor_start（匿名访问 Sci-Hub/LibGen）")
-    except Exception:
-        pass
+    if allow_grey:
+        try:
+            from ..tor import check_tor_circuit
+            if not check_tor_circuit(config):
+                tips.append("Tor 未运行 → 运行: scansci_pdf_tor(action=\"start\")")
+        except Exception:
+            pass
 
     # Check WebVPN
     if not config.get("vpnsci_enabled"):
         tips.append("有高校账号？运行: scansci-pdf config_set vpnsci_enabled true")
 
     # Manual fallback
-    tips.append(f"手动下载: https://sci-hub.ru/{doi}")
+    if allow_grey:
+        tips.append(f"手动下载: https://sci-hub.ru/{doi}")
+    else:
+        tips.append(f"出版商入口: https://doi.org/{doi}")
 
     # Network diagnostic
     tips.append("运行网络诊断: scansci-pdf network_diagnose")

@@ -7,6 +7,8 @@ Other publishers fall through to Crossref/Unpaywall/OpenAlex.
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
+from itertools import chain
 from pathlib import Path
 from typing import Any
 
@@ -24,10 +26,9 @@ def _load_publisher_cookies(session: requests.Session, config: dict[str, Any]) -
         pass
     # Also load CARSI/institutional login cookies
     try:
-        from ..config import DATA_DIR
+        from ..config import carsi_cookie_directory
         import json as _json
-        cache_dir = Path(config.get("cache_dir", str(DATA_DIR / "cache")))
-        carsi_dir = cache_dir / "carsi_cookies"
+        carsi_dir = carsi_cookie_directory(config)
         if carsi_dir.is_dir():
             for cf in carsi_dir.glob("*.json"):
                 try:
@@ -289,19 +290,44 @@ def try_publisher_direct(doi: str, output_path: Path, config: dict[str, Any]) ->
 # MDPI direct download
 # ============================================================
 
+def _matches_mdpi_asset(path: Path, doi: str) -> bool:
+    import pymupdf
+
+    with pymupdf.open(path) as document:
+        first_page = re.sub(r"\s+", "", document[0].get_text()).lower()
+        return re.search(re.escape(doi.lower()) + r"(?!\d)", first_page) is not None
+
+
+def _mdpi_page_pdf_urls(session: requests.Session, landing: str, config: dict[str, Any]) -> Iterator[str]:
+    from ..network import proxy_dict, select_proxy_for_url
+
+    try:
+        with session.get(landing, timeout=10, proxies=proxy_dict(select_proxy_for_url(landing, config))) as response:
+            if response.status_code == 200:
+                pdf_match = re.search(r'citation_pdf_url["\s]+content="([^"]+)"', response.text[:5000], re.I)
+                if not pdf_match:
+                    pdf_match = re.search(r'href="(/[^"]*?/pdf[^"]*)"', response.text[:10000], re.I)
+                if pdf_match:
+                    pdf_url = pdf_match.group(1)
+                    yield f"https://www.mdpi.com{pdf_url}" if pdf_url.startswith("/") else pdf_url
+    except requests.RequestException:
+        pass
+    yield f"{landing}/pdf"
+
+
 def try_mdpi_direct(doi: str, output_path: Path, config: dict[str, Any]) -> dict[str, Any] | None:
     """Download MDPI open access papers directly."""
     if not doi.startswith("10.3390/"):
         return None
 
     from ..pdf_utils import is_pdf_file, success, _response_looks_pdf
-    from ..network import USER_AGENT, polite_delay
+    from ..network import USER_AGENT, polite_delay, proxy_dict, select_proxy_for_url
+    from ..pipeline import _mdpi_variants
+    from ..publisher_pdf_router import _mdpi_landing_url_from_doi
 
     article_id = doi.split("10.3390/")[-1]
-
-    urls = [
-        f"https://www.mdpi.com/{article_id}/pdf",
-    ]
+    landing = _mdpi_landing_url_from_doi(doi) or f"https://www.mdpi.com/{article_id}"
+    asset_urls = _mdpi_variants(doi, exact=True) if config.get("lane_mdpi_cdn", True) else []
 
     try:
         session = requests.Session()
@@ -309,39 +335,29 @@ def try_mdpi_direct(doi: str, output_path: Path, config: dict[str, Any]) -> dict
         session.headers.update({"User-Agent": USER_AGENT})
         polite_delay(config)
 
-        # First try landing page to get real PDF URL
-        try:
-            resp = session.get(f"https://www.mdpi.com/{article_id}", timeout=10, allow_redirects=True)
-            if resp.status_code == 200:
-                pdf_match = re.search(r'citation_pdf_url["\s]+content="([^"]+)"', resp.text[:5000], re.I)
-                if not pdf_match:
-                    pdf_match = re.search(r'href="(/[^"]*?/pdf[^"]*)"', resp.text[:10000], re.I)
-                if pdf_match:
-                    pdf_url = pdf_match.group(1)
-                    if pdf_url.startswith("/"):
-                        pdf_url = f"https://www.mdpi.com{pdf_url}"
-                    urls.insert(0, pdf_url)
-        except Exception:
-            pass
-
-        for pdf_url in urls:
+        for pdf_url in chain(asset_urls, _mdpi_page_pdf_urls(session, landing, config)):
+            is_asset = pdf_url in asset_urls
+            candidate = output_path.with_suffix(".mdpi-candidate") if is_asset else output_path
             try:
-                resp2 = session.get(pdf_url, timeout=15, stream=True,
-                                    headers={"Accept": "application/pdf,*/*"})
-                if resp2.status_code >= 400:
-                    continue
-
-                iterator = resp2.iter_content(chunk_size=8192)
-                first = next(iterator, b"")
-                if not _response_looks_pdf(resp2, first):
-                    continue
-
-                if not _write_pdf_atomic(output_path, first, iterator):
-                    continue
-                if is_pdf_file(output_path):
+                with session.get(
+                    pdf_url, timeout=15, stream=True, headers={"Accept": "application/pdf,*/*"},
+                    proxies=proxy_dict(select_proxy_for_url(pdf_url, config)),
+                ) as response:
+                    if response.status_code >= 400:
+                        continue
+                    iterator = response.iter_content(chunk_size=8192)
+                    first = next(iterator, b"")
+                    if not _response_looks_pdf(response, first) or not _write_pdf_atomic(candidate, first, iterator):
+                        continue
+                if is_pdf_file(candidate) and (not is_asset or _matches_mdpi_asset(candidate, doi)):
+                    if is_asset:
+                        candidate.replace(output_path)
                     return success(doi, output_path, "MDPIDirect")
             except Exception:
                 continue
+            finally:
+                if is_asset:
+                    candidate.unlink(missing_ok=True)
     except Exception:
         pass
     return None

@@ -965,11 +965,10 @@ class PaperFetcher:
             logger.warning("Failed to save cache for %s: %s", paper.doi, e)
 
     def clear_cache(self):
-        cache_dir = Path(self.config.get("cache_dir", ".cache"))
-        if cache_dir.exists():
-            for f in cache_dir.glob("*.json"):
-                f.unlink()
-            logger.info("Cache cleared.")
+        from .cache import cache_clear
+
+        count = cache_clear(None, {"cache_dir": self.config.get("cache_dir", ".cache")})
+        logger.info("Cleared %d paper cache entries.", count)
 
     def close(self):
         if self._auth:

@@ -177,8 +177,9 @@ class PersistentBrowser:
 
     def close(self):
         """Explicitly close the browser."""
-        self._cleanup()
-        log.info("   [browser] Persistent browser closed")
+        if self._browser is not None:
+            self._cleanup()
+            log.info("   [browser] Persistent browser closed")
 
 
 # Module-level singleton
@@ -204,15 +205,9 @@ def close_browser():
 
 def _save_cookies_json(cookies: list[dict[str, Any]], cookie_file: Path) -> None:
     """Save cookies in JSON format (scansci-pdf compatible)."""
-    cookie_data = [
-        {"name": c["name"], "value": c["value"], "domain": c.get("domain", ""), "path": c.get("path", "/")}
-        for c in cookies
-    ]
-    cookie_file.parent.mkdir(parents=True, exist_ok=True)
-    cookie_file.write_text(
-        json.dumps(cookie_data, indent=2, ensure_ascii=False),
-        encoding="utf-8",
-    )
+    from .browser_cookies import _save_cookies_json as save_cookies
+
+    save_cookies(cookies, cookie_file)
 
 
 def _save_cookies_netscape(cookies: list[dict[str, Any]], cookie_file: Path) -> None:
@@ -386,10 +381,9 @@ def webvpn_login(config: dict[str, Any]) -> bool:
 
 def carsi_login(publisher: str, config: dict[str, Any], *, login_url: str, domains: list[str]) -> bool:
     """Login to CARSI federated authentication via stealth browser."""
-    from .config import DATA_DIR
-    cache_dir = Path(config.get("cache_dir", str(DATA_DIR / "cache"))) / "carsi_cookies"
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    cookie_file = cache_dir / f"{publisher}.json"
+    from .config import carsi_cookie_directory
+
+    cookie_file = carsi_cookie_directory(config) / f"{publisher}.json"
 
     def _detect(context: Any, page: Any) -> bool:
         try:

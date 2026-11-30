@@ -43,6 +43,40 @@ class TestPdfUrlHint:
             "https://www.nature.com/articles/s41586-021-03819-2")
 
 
+def test_single_mdpi_download_uses_public_asset_and_checks_doi(tmp_path, monkeypatch):
+    import pymupdf
+    from requests import Response
+
+    from scansci_pdf.sources import publishers
+
+    doi = "10.3390/en12010163"
+    asset, revision, *_ = _mdpi_variants(doi, exact=True)
+    assert asset.endswith("/energies-12-00163.pdf")
+    requested = []
+
+    def get(session, url, **kwargs):
+        requested.append(url)
+        response = Response()
+        response.status_code = 200 if url in (asset, revision) else 403
+        response._content_consumed = True
+        if response.status_code == 200:
+            with pymupdf.open() as pdf:
+                page = pdf.new_page()
+                text = "10.3390/en120101630" if url == asset else doi
+                page.insert_text((72, 72), f"DOI: {text}\n" + "Open access research article.\n" * 20)
+                pdf.new_page().insert_text((72, 72), "Continued.")
+                response._content = pdf.tobytes()
+        return response
+
+    monkeypatch.setattr(publishers.requests.Session, "get", get)
+    monkeypatch.setattr("scansci_pdf.network.polite_delay", lambda config: None)
+    destination = tmp_path / "result.pdf"
+    result = publishers.try_mdpi_direct(doi, destination, {})
+    assert result["success"] and result["source"] == "MDPIDirect"
+    assert requested == [asset, revision]
+    assert list(tmp_path.iterdir()) == [destination]
+
+
 class TestLaneResultGuarantee:
     def test_grey_disabled_entries_get_explicit_failure_rows(
             self, tmp_path: Path, monkeypatch):

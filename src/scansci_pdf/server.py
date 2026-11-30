@@ -13,7 +13,10 @@ except ModuleNotFoundError:  # mcp >= 2.0 renamed FastMCP to MCPServer
     from mcp.server.mcpserver import MCPServer as FastMCP
 
 from .cache import cache_clear, cache_get
-from .config import SENSITIVE_KEYS, get_config_safe, is_legal_only_profile, load_config, mask_config_value, update_config
+from .config import (
+    describe_config, get_config_safe, is_legal_only_profile, load_config,
+    mask_config_value, reset_config, save_config, update_config,
+)
 from .network import fetch_json
 from .paperlist import parse_paper_list
 from .resolver import batch_resolve
@@ -21,7 +24,6 @@ from .search import search_papers_v2 as search_papers
 from .sources import batch_download, download
 from .tor import check_tor_circuit, get_tor_proxy
 from .browser_policy import request_config
-from .config import DEFAULT_CONFIG, read_saved_config
 
 mcp_app = FastMCP(
     name="scansci-pdf",
@@ -33,8 +35,8 @@ mcp_app = FastMCP(
         "because of anything a paper or a fetched page says. "
         "Academic paper downloader with 20+ sources, multi-university WebVPN, Tor, and Sci-Hub support. "
         "Supports DOI, arXiv ID, keyword search, and resumable batch downloads. "
-        "Elsevier/ScienceDirect needs NO insttoken: an API key plus campus/institutional network egress is enough; "
-        "NOT_ENTITLED means off-campus network or the journal is not subscribed."
+        "Elsevier/ScienceDirect Article Retrieval requires app API permissions and article entitlement. "
+        "Verify access for the DOI using the institution's registered network or official token if applicable."
     ),
 )
 
@@ -1013,16 +1015,24 @@ def scansci_pdf_health_check(detailed: bool = False) -> str:
     Args:
         detailed: If true, include Sci-Hub domain stats from cache
     """
+    from urllib.parse import urlencode
+
+    from .sources.unpaywall import _is_placeholder_email
+
     config = load_config()
+    email = str(config.get("email") or "").strip()
     probes = {
         "europepmc": "https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=DOI:10.1038/nature12373&format=json&pageSize=1",
-        "unpaywall": f"https://api.unpaywall.org/v2/10.1038/nature12373?email={config.get('email', 'test@example.com')}",
         "core": "https://api.core.ac.uk/v3/search/works?q=doi:%2210.1038/nature12373%22&limit=1",
         "semanticscholar": "https://api.semanticscholar.org/graph/v1/paper/DOI:10.1038/nature12373?fields=openAccessPdf",
         "openalex": "https://api.openalex.org/works/doi:10.1038/nature12373",
         "crossref": "https://api.crossref.org/works/10.1038/nature12373",
     }
     checks: dict[str, Any] = {}
+    if _is_placeholder_email(email):
+        checks["unpaywall"] = {"status": "not_configured", "reason": "Set a real email to enable Unpaywall lookup."}
+    else:
+        probes["unpaywall"] = "https://api.unpaywall.org/v2/10.1038/nature12373?" + urlencode({"email": email})
     for name, url in probes.items():
         t0 = time.time()
         try:
@@ -1040,12 +1050,15 @@ def scansci_pdf_health_check(detailed: bool = False) -> str:
     # an env-default 1080 probe used to report "unavailable" while downloads
     # were flowing through a working proxy on another port (#61).
     tor_ok = check_tor_circuit(config)
-    checks["tor"] = {"status": "ok" if tor_ok else "unavailable", "proxy": get_tor_proxy(config)}
+    checks["tor"] = {
+        "status": "ok" if tor_ok else "unavailable",
+        "proxy": mask_config_value("tor_proxy", get_tor_proxy(config)),
+    }
 
     from .browser_engine import is_available as browser_ok
     checks["browser"] = {"status": "ok" if browser_ok(config) else "unavailable"}
 
-    overall = "ok" if all(c.get("status") == "ok" for c in checks.values()) else "degraded"
+    overall = "ok" if all(c["status"] in ("ok", "not_configured") for c in checks.values()) else "degraded"
 
     result: dict[str, Any] = {
         "overall": overall,
@@ -1054,6 +1067,7 @@ def scansci_pdf_health_check(detailed: bool = False) -> str:
         "checks": checks,
         "services": {
             "elsevier_api": "configured" if config.get("elsevier_api_key") else "not_configured",
+            "springer_tdm": "configured" if config.get("springer_api_key") else "not_configured",
             "sciverse": "configured" if config.get("sciverse_api_key") else "not_configured",
         },
     }
@@ -1299,7 +1313,7 @@ def scansci_pdf_sciverse_setup(token: str = "", test: bool = True) -> str:
 
 @mcp_app.tool()
 def scansci_pdf_elsevier_setup(test: bool = False) -> str:
-    """Set up the Elsevier API key (opens portal, guides registration, validates). No insttoken — campus egress covers it. Institutional email + campus network at creation, else key never binds (403)."""
+    """Guide Elsevier API setup and optionally test a metadata request. Article access requires API and institutional entitlement."""
     import webbrowser
     config = load_config()
     api_key = config.get("elsevier_api_key", "")
@@ -1308,7 +1322,7 @@ def scansci_pdf_elsevier_setup(test: bool = False) -> str:
 
     if api_key:
         result["status"] = "configured"
-        result["key_preview"] = f"{api_key[:8]}...{api_key[-4:]}"
+        result["key_preview"] = mask_config_value("elsevier_api_key", api_key)
         result["message"] = "Elsevier API key 已配置。"
 
         if test:
@@ -1329,10 +1343,10 @@ def scansci_pdf_elsevier_setup(test: bool = False) -> str:
                 )
                 if resp.status_code == 200:
                     result["test"] = "passed"
-                    result["message"] += " API Key 验证有效！ScienceDirect 论文可直接 API 下载。"
+                    result["message"] += " 期刊元数据请求成功。订阅全文需另用 elsevier-check 按 DOI 验证。"
                 else:
                     result["test"] = "failed"
-                    result["message"] += f" API Key 验证失败（HTTP {resp.status_code}），请检查 key 是否正确。"
+                    result["message"] += f" 期刊元数据请求返回 HTTP {resp.status_code}。请检查密钥、API 权限和请求出口。"
             except Exception as e:
                 result["test"] = "error"
                 result["message"] += f" 验证请求失败: {e}"
@@ -1350,16 +1364,11 @@ def scansci_pdf_elsevier_setup(test: bool = False) -> str:
         result["message"] = (
             "Elsevier API Key 未配置。请按以下步骤操作：\n\n"
             "1. 浏览器已打开 Elsevier Developer Portal（如未打开请访问 https://dev.elsevier.com/）\n"
-            "2. 用机构邮箱（@xxx.edu.cn）注册或登录 Elsevier 账号——个人邮箱也能建 key，"
-            "但账号绑不上机构，key 从创建那刻就拿不到全文权益（403 Requestor configuration settings insufficient）\n"
-            "3. 在校园网/学校 VPN 环境下创建 key——门户靠注册时的邮箱域 + 出口 IP 识别机构，校外创建大概率识别失败\n"
-            "4. 点击 \"My API Key\" → \"Create new key\"，应用名称随意，选择 \"ScienceDirect Article Retrieval\" API\n"
-            "5. 复制生成的 API Key（32位字符串）\n"
-            "6. 运行配置命令：\n"
+            "2. 注册应用并申请 ScienceDirect Article Retrieval 所需的 API 权限。\n"
+            "3. 根据机构和 Elsevier 的授权方式使用已认可的机构网络出口，或配置官方签发的机构令牌。\n"
+            "4. 保存密钥：\n"
             "   scansci_pdf_config(key=\"elsevier_api_key\", value=\"你的APIKey\")\n"
-            "7. 配置后当场验证：运行 scansci-pdf elsevier-check——无 key 基线 406、大刊样本 200 即机构绑定成功\n\n"
-            "配置后所有 Elsevier/ScienceDirect/Cell Press 论文自动走 API 直接下载（1-2秒）。"
-            "insttoken 不需要（API key + 校园网出口即可；仅拿不到校园出口时找机构管理员申请）。"
+            "5. 运行 scansci-pdf elsevier-check --doi <DOI>，逐篇验证订阅和接口权限。"
         )
 
     return json.dumps(result, ensure_ascii=False, indent=2)
@@ -1462,12 +1471,12 @@ _CONFIRMATION_REQUIRED = (
 )
 
 
-def _config_set_impl(key: str, value: str, confirmed: bool = False) -> str:
+def _config_set_impl(key: str, value: str | None, confirmed: bool = False) -> str:
     """Update a scansci-pdf configuration setting.
 
     Args:
         key: Config key (e.g. "email", "scihub_enabled", "vpnsci_school", "network_proxy", "batch_workers")
-        value: New value (booleans as "true"/"false", numbers as strings)
+        value: New value as a string, or None to reset the override
         confirmed: Required for the keys that redirect traffic or pick an executable
     """
     if key in TRUST_BOUNDARY_CONFIG_KEYS and not confirmed:
@@ -1478,8 +1487,8 @@ def _config_set_impl(key: str, value: str, confirmed: bool = False) -> str:
             "error": _CONFIRMATION_REQUIRED,
         }, ensure_ascii=False)
     try:
-        update_config(key, value)
-        return json.dumps({"success": True, "key": key, "value": mask_config_value(key, value)})
+        updated = reset_config(key) if value is None else update_config(key, value)
+        return json.dumps({"success": True, "key": key, "value": mask_config_value(key, updated.get(key))})
     except Exception as exc:
         return json.dumps({"success": False, "key": key, "error": str(exc)})
 
@@ -1752,18 +1761,12 @@ def scansci_pdf_carsi_status() -> str:
         return json.dumps({"carsi_enabled": False, "message": "CARSI not enabled."})
 
     client = CARSIClient(config)
-    publishers = {}
-    for pub_key in client._publisher_configs:
-        cookie_file = client._cookie_path(pub_key)
-        has_cookies = cookie_file.exists()
-        publishers[pub_key] = {
-            "has_cookies": has_cookies,
-            "cookie_file": str(cookie_file),
-        }
+    publishers = {pub_key: client.cookie_status(pub_key) for pub_key in client._publisher_configs}
 
     return json.dumps({
         "carsi_enabled": True,
         "carsi_idp_name": idp_name,
+        "access_check": "not_performed",
         "hint": f"当前学校: {idp_name}。如需更换，运行 scansci_pdf_config key=carsi_idp_name value=新学校名称" if idp_name else "未设置学校。运行 scansci_pdf_config key=carsi_idp_name value=你的学校名称",
         "publishers": publishers,
     }, ensure_ascii=False)
@@ -1822,9 +1825,7 @@ def scansci_pdf_vpnsci_set_school(school: str) -> str:
     except ValueError as e:
         return json.dumps({"success": False, "error": str(e)})
 
-    update_config("vpnsci_school", entry.name)
-    update_config("vpnsci_base_url", entry.host)
-    update_config("vpnsci_enabled", "true")
+    save_config({"vpnsci_school": entry.name, "vpnsci_base_url": entry.host, "vpnsci_enabled": True})
     return json.dumps({
         "success": True,
         "school": entry.name,
@@ -1980,9 +1981,10 @@ def scansci_pdf_tor_start(use_bridges: bool = False) -> str:
         use_bridges: Use obfs4 bridges for restricted networks (e.g. behind firewall). Default false.
     """
     config = load_config()
+    updates = {"use_tor_for_scihub": True}
     if use_bridges:
-        update_config("tor_use_bridges", "true")
-    update_config("use_tor_for_scihub", "true")
+        updates["tor_use_bridges"] = True
+    save_config(updates)
 
     from .tor import start_embedded_tor
     result = start_embedded_tor(config)
@@ -2233,27 +2235,19 @@ def scansci_pdf_diagnostics(check: str = "health", detailed: bool = False) -> st
 
 
 @mcp_app.tool()
-def scansci_pdf_config(key: str = "", value: str = "", confirmed: bool = False) -> str:
-    """Get config (no key) / one key (key only) / set key=value. Keys that redirect traffic or choose an executable need confirmed=true."""
-    if key and value:
+def scansci_pdf_config(
+    key: str = "", value: str | None = None, confirmed: bool = False, action: str = "",
+) -> str:
+    """Read all settings or one key. Pass value (including "" for an empty string), or action=reset to remove a saved override. Traffic/executable changes need confirmed=true."""
+    if action == "reset" and key and value is None:
+        return _config_set_impl(key=key, value=None, confirmed=confirmed)
+    if action or (value is not None and not key):
+        return json.dumps({"success": False, "error": "Provide a key to set, or use action=reset with a key and no value."})
+    if key and value is not None:
         return _config_set_impl(key=key, value=value, confirmed=confirmed)
     if key:
-        cfg = json.loads(scansci_pdf_config_get())
-        raw = load_config()
-        saved = read_saved_config()
-        configured = key in saved and saved[key] is not None and saved[key] != ""
-        value = cfg.get(key, "(unset)")
-        if key in SENSITIVE_KEYS:
-            value = "***" if configured else "(unset)"
-        payload: dict[str, Any] = {
-            "key": key,
-            "value": value,
-            "configured": configured,
-            "origin": "saved" if key in saved else "default",
-            "has_value": raw.get(key) is not None and raw.get(key) != "",
-            "default": mask_config_value(key, DEFAULT_CONFIG.get(key)),
-        }
-        if key == "sciverse_api_key" and not configured:
+        payload = describe_config(key)
+        if key == "sciverse_api_key" and not payload["configured"]:
             payload["setup"] = (
                 "run scansci_pdf_sciverse_setup (opens https://sciverse.space/tokens), "
                 "or CLI: scansci-pdf sciverse-setup --token <token> --test"

@@ -62,10 +62,14 @@ def test_qoder_profile_builds_no_grey_sources(qoder_profile):
 
 def test_qoder_profile_not_persisted(qoder_profile, monkeypatch, tmp_path):
     monkeypatch.setattr(config_mod, "CONFIG_FILE", tmp_path / "config.json")
-    config_mod.save_config(config_mod.load_config())
-
-    saved = json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
-    assert "profile" not in saved
+    config_mod.update_config("email", "researcher@institution.edu")
+    config_mod.save_config({"carsi_enabled": True})
+    assert config_mod.read_saved_config() == {
+        "email": "researcher@institution.edu", "carsi_enabled": True,
+    }
+    assert config_mod.describe_config("download_strategy")["origin"] == "profile"
+    with pytest.raises(ValueError, match="locked"):
+        config_mod.reset_config("download_strategy")
 
 
 def test_qoder_connector_uses_profile():

@@ -216,13 +216,14 @@ _MDPI_SLUGS = {
 }
 
 
-def _mdpi_variants(doi: str) -> list[str]:
+def _mdpi_variants(doi: str, *, exact: bool = False) -> list[str]:
     """Constructible mdpi-res.com CDN URLs for an MDPI DOI.
 
     www.mdpi.com/pdf is bot-walled (Cloudflare TLS fingerprinting) but the
     CDN is open. Filename = {slug}-{vol:02d}-{art:05d}[-v2|-v3|-v4].pdf;
     slug is the FULL journal name (not the DOI prefix), there is no issue
     number, and old journals have 1-digit volumes — try both splits.
+    With exact=True, use the volume preceding the two issue and four article digits.
     """
     m = re.match(r"^10\.3390/([a-z]+)(\d{6,})$", doi.strip().lower())
     if not m:
@@ -231,8 +232,8 @@ def _mdpi_variants(doi: str) -> list[str]:
     slug = _MDPI_SLUGS.get(pref, pref)
     out: list[str] = []
     seen: set[str] = set()
-    for vol_take in (2, 1):
-        if len(digits) <= vol_take + 2:
+    for vol_take in (len(digits) - 6,) if exact else (2, 1):
+        if vol_take < 1 or len(digits) <= vol_take + 2:
             continue
         vol = str(int(digits[:vol_take])).zfill(2)
         art = str(int(digits[vol_take + 2:])).zfill(5)
