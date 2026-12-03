@@ -70,6 +70,58 @@ def test_failed_upgrade_preserves_config_and_ready_runtime(launcher, monkeypatch
     assert len(list((module.runtime_root() / "runtimes").glob("*/ready.json"))) == 1
 
 
+def test_runtime_retries_ensurepip_after_interrupted_bootstrap(launcher, monkeypatch):
+    module, commands = launcher
+    monkeypatch.setattr(module.shutil, "which", lambda name: None)
+    created = []
+    ensurepip_calls = 0
+    pip_available = False
+
+    def create_venv(location):
+        created.append(location)
+        executable = location / ("Scripts/python.exe" if module.os.name == "nt" else "bin/python")
+        executable.parent.mkdir(parents=True, exist_ok=True)
+        executable.touch()
+
+    def run(command, **kwargs):
+        nonlocal ensurepip_calls, pip_available
+        commands.append(command)
+        if command[1:] == ["-m", "pip", "--version"]:
+            return subprocess.CompletedProcess(command, 0 if pip_available else 1)
+        if command[1:] == ["-m", "ensurepip", "--upgrade"]:
+            ensurepip_calls += 1
+            if ensurepip_calls == 1:
+                raise subprocess.CalledProcessError(1, command)
+            pip_available = True
+        if command[1:4] == ["-m", "pip", "install"]:
+            assert pip_available, "pip must be repaired before installing dependencies"
+        return subprocess.CompletedProcess(command, 0)
+
+    class FakeEnvBuilder:
+        def __init__(self, *, with_pip):
+            assert with_pip is False
+
+        def create(self, location):
+            create_venv(location)
+
+    monkeypatch.setattr(module.venv, "EnvBuilder", FakeEnvBuilder)
+    monkeypatch.setattr(module.subprocess, "run", run)
+
+    with pytest.raises(subprocess.CalledProcessError):
+        module.prepare_runtime()
+    assert not (created[0] / "ready.json").exists()
+
+    executable = module.prepare_runtime()
+    assert executable.parent.parent == created[0]
+    assert (created[0] / "ready.json").is_file()
+    assert len(created) == 1
+    assert ensurepip_calls == 2
+
+    completed_commands = len(commands)
+    assert module.prepare_runtime() == executable
+    assert len(commands) == completed_commands
+
+
 def test_launch_reads_stable_data_directory(launcher, monkeypatch):
     module, _ = launcher
     executable = module.prepare_runtime()

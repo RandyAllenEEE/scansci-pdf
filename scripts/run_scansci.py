@@ -59,8 +59,21 @@ def prepare_runtime() -> Path:
                 subprocess.run([uv, "venv", "--python", sys.executable, str(location)], check=True, stdout=sys.stderr, **PROCESS_OPTIONS)
             else:
                 venv.EnvBuilder(with_pip=False).create(location)
-                subprocess.run([str(executable), "-m", "ensurepip", "--upgrade"], check=True, stdout=sys.stderr, **PROCESS_OPTIONS)
-        installer = [uv, "pip", "install", "--python", str(executable)] if uv else [str(executable), "-m", "pip", "install"]
+        if uv:
+            installer = [uv, "pip", "install", "--python", str(executable)]
+        else:
+            pip = [str(executable), "-m", "pip"]
+            # An interrupted bootstrap can leave Python installed without pip.
+            pip_status = subprocess.run(
+                pip + ["--version"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                **PROCESS_OPTIONS,
+            )
+            if pip_status.returncode:
+                subprocess.run(
+                    [str(executable), "-m", "ensurepip", "--upgrade"],
+                    check=True, stdout=sys.stderr, **PROCESS_OPTIONS,
+                )
+            installer = pip + ["install"]
         subprocess.run(installer + ["-r", str(ROOT / "config/runtime-requirements.txt")], check=True, stdout=sys.stderr, **PROCESS_OPTIONS)
         subprocess.run(installer + ["--no-deps", str(ROOT)], check=True, stdout=sys.stderr, **PROCESS_OPTIONS)
         subprocess.run(
