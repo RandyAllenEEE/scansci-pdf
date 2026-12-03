@@ -18,6 +18,10 @@ class TestResolveBackend:
         monkeypatch.setattr(bb, "is_available", lambda name=None: name == "camoufox")
         assert bb.resolve_backend({"browser_backend": "camoufox"}) == "camoufox"
 
+    def test_missing_patchright_falls_back_to_camoufox(self, monkeypatch):
+        monkeypatch.setattr(bb, "is_available", lambda name=None: name == "camoufox")
+        assert bb.resolve_backend() == "camoufox"
+
     def test_unknown_value_resets_to_default(self, _all_backends):
         assert bb.resolve_backend({"browser_backend": "nonsense"}) == bb.DEFAULT_BACKEND
 

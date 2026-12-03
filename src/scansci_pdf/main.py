@@ -44,8 +44,8 @@ def run_server(
     if profile != "default":
         log.info(f"Compliance profile: {profile} (grey sources disabled)")
 
-    # Check dependencies before starting
-    print_status()
+    # Leave the fallback browser unloaded until a request needs it.
+    print_status(probe_camoufox=True)
 
     from .server import mcp_app
 

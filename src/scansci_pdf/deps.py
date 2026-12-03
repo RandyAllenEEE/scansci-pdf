@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+from importlib.util import find_spec
 from typing import Any
 
 from .log import get_logger
@@ -39,8 +40,8 @@ def check_dependency(module_name: str) -> bool:
         return False
 
 
-def check_all() -> dict[str, dict[str, Any]]:
-    """Check all dependencies and return status report."""
+def check_all(*, probe_camoufox: bool = False) -> dict[str, dict[str, Any]]:
+    """Check dependencies, optionally deferring the Camoufox import."""
     result = {"core": {}, "optional": {}}
 
     for module, desc in CORE_DEPS.items():
@@ -52,7 +53,10 @@ def check_all() -> dict[str, dict[str, Any]]:
         }
 
     for module, desc in OPTIONAL_DEPS.items():
-        available = check_dependency(module)
+        if probe_camoufox and module == "camoufox":
+            available = find_spec(module) is not None
+        else:
+            available = check_dependency(module)
         result["optional"][module] = {
             "available": available,
             "description": desc,
@@ -84,9 +88,9 @@ def warn_missing(feature: str, module: str) -> None:
     log.warning(f"Feature '{feature}' disabled: install '{module}' to enable")
 
 
-def print_status() -> None:
+def print_status(*, probe_camoufox: bool = False) -> None:
     """Print dependency status to stderr."""
-    report = check_all()
+    report = check_all(probe_camoufox=probe_camoufox)
 
     log.info("=== Dependency Status ===")
 
@@ -103,7 +107,7 @@ def print_status() -> None:
     has_optional = False
     for module, info in report["optional"].items():
         if info["available"]:
-            status = "OK"
+            status = "found; import deferred" if probe_camoufox and module == "camoufox" else "OK"
         else:
             status = "optional"
             has_optional = True
