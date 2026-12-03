@@ -28,6 +28,7 @@ OPTIONAL_DEPS = {
     "camoufox": "Anti-detect Firefox fallback browser backend",
 }
 
+_STARTUP_DEFERRED_DEPS = frozenset({"camoufox", "pymupdf"})
 _feature_status: dict[str, bool] = {}
 
 
@@ -40,28 +41,21 @@ def check_dependency(module_name: str) -> bool:
         return False
 
 
-def check_all(*, probe_camoufox: bool = False) -> dict[str, dict[str, Any]]:
-    """Check dependencies, optionally deferring the Camoufox import."""
+def check_all(*, startup: bool = False) -> dict[str, dict[str, Any]]:
+    """Check dependencies, deferring heavy imports at server startup."""
     result = {"core": {}, "optional": {}}
 
-    for module, desc in CORE_DEPS.items():
-        available = check_dependency(module)
-        result["core"][module] = {
-            "available": available,
-            "description": desc,
-            "required": True,
-        }
-
-    for module, desc in OPTIONAL_DEPS.items():
-        if probe_camoufox and module == "camoufox":
-            available = find_spec(module) is not None
-        else:
-            available = check_dependency(module)
-        result["optional"][module] = {
-            "available": available,
-            "description": desc,
-            "required": False,
-        }
+    for group, dependencies in (("core", CORE_DEPS), ("optional", OPTIONAL_DEPS)):
+        for module, desc in dependencies.items():
+            if startup and module in _STARTUP_DEFERRED_DEPS:
+                available = find_spec(module) is not None
+            else:
+                available = check_dependency(module)
+            result[group][module] = {
+                "available": available,
+                "description": desc,
+                "required": group == "core",
+            }
 
     return result
 
@@ -88,16 +82,19 @@ def warn_missing(feature: str, module: str) -> None:
     log.warning(f"Feature '{feature}' disabled: install '{module}' to enable")
 
 
-def print_status(*, probe_camoufox: bool = False) -> None:
+def print_status(*, startup: bool = False) -> None:
     """Print dependency status to stderr."""
-    report = check_all(probe_camoufox=probe_camoufox)
+    report = check_all(startup=startup)
+    deferred = _STARTUP_DEFERRED_DEPS if startup else ()
 
     log.info("=== Dependency Status ===")
 
     all_ok = True
     for module, info in report["core"].items():
-        status = "OK" if info["available"] else "MISSING"
-        if not info["available"]:
+        if info["available"]:
+            status = "found; import deferred" if module in deferred else "OK"
+        else:
+            status = "MISSING"
             all_ok = False
         log.info(f"  [{status}] {module} - {info['description']}")
 
@@ -107,7 +104,7 @@ def print_status(*, probe_camoufox: bool = False) -> None:
     has_optional = False
     for module, info in report["optional"].items():
         if info["available"]:
-            status = "found; import deferred" if probe_camoufox and module == "camoufox" else "OK"
+            status = "found; import deferred" if module in deferred else "OK"
         else:
             status = "optional"
             has_optional = True

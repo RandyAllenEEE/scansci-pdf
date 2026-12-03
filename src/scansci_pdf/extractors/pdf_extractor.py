@@ -4,8 +4,6 @@ import logging
 import re
 from pathlib import Path
 
-import pymupdf
-
 logger = logging.getLogger(__name__)
 
 # Patterns for figure captions
@@ -30,6 +28,8 @@ def extract_text(pdf_path: str | Path) -> str:
         return ""
 
     try:
+        import pymupdf
+
         doc = pymupdf.open(str(pdf_path))
     except Exception as e:
         logger.error("Failed to open PDF %s: %s", pdf_path, e)
@@ -102,6 +102,8 @@ def extract_from_bytes(pdf_bytes: bytes) -> str:
         Extracted text content.
     """
     try:
+        import pymupdf
+
         doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
     except Exception as e:
         logger.error("Failed to open PDF from bytes: %s", e)
