@@ -14,6 +14,18 @@ from .storage import atomic_write_json, file_lock
 DATA_DIR = Path(os.environ.get("SCANSCI_PDF_DATA_DIR", str(Path.home() / ".scansci-pdf")))
 CONFIG_FILE = DATA_DIR / "config.json"
 
+_CREDENTIAL_ENV = {
+    "core_api_key": "SCANSCI_PDF_CORE_API_KEY",
+    "openalex_api_key": "SCANSCI_PDF_OPENALEX_API_KEY",
+    "sciverse_api_key": "SCANSCI_PDF_SCIVERSE_API_KEY",
+    "elsevier_api_key": "SCANSCI_PDF_ELSEVIER_API_KEY",
+    "elsevier_insttoken": "SCANSCI_PDF_ELSEVIER_INSTTOKEN",
+    "springer_api_key": "SCANSCI_PDF_SPRINGER_API_KEY",
+    "zotero_api_key": "SCANSCI_PDF_ZOTERO_API_KEY",
+    "camofox_api_key": "SCANSCI_PDF_CAMOFOX_API_KEY",
+    "camofox_access_key": "SCANSCI_PDF_CAMOFOX_ACCESS_KEY",
+}
+
 DEFAULT_SCIHUB_DOMAINS = [
     # Direct PDF mirrors (no CAPTCHA, PDF via sci.bban.top iframe) — verified 2026-07
     # vg/al 现为 Turnstile 门/首页壳（2026-08-31 实测），保留用于人工点一次模式
@@ -195,6 +207,9 @@ def _effective_config(saved: dict[str, Any]) -> dict[str, Any]:
     config = {**DEFAULT_CONFIG, **saved}
     if "browser_mode" not in saved and saved.get("browser_headless") is True:
         config["browser_mode"] = "headless"
+    for key, variable in _CREDENTIAL_ENV.items():
+        if value := os.environ.get(variable):
+            config[key] = value
     return _apply_compliance_profile(config)
 
 
@@ -222,7 +237,10 @@ def _save_config_unlocked(config: dict[str, Any]) -> None:
     atomic_write_json(CONFIG_FILE, persisted)
 
 
-def _check_writable_key(key: str) -> None:
+def _check_writable_key(key: str, *, reset: bool = False) -> None:
+    variable = _CREDENTIAL_ENV.get(key)
+    if not reset and variable and os.environ.get(variable):
+        raise ValueError(f"{key} is supplied by {variable}. Update the Codex global .env and restart Codex.")
     profile = active_profile()
     if key == "profile" or key in _COMPLIANCE_PROFILES.get(profile, {}):
         raise ValueError(f"Config key '{key}' is locked by the '{profile}' compliance profile")
@@ -240,7 +258,7 @@ def save_config(updates: dict[str, Any]) -> None:
 
 def reset_config(key: str) -> dict[str, Any]:
     """Remove a saved override and return the resulting effective configuration."""
-    _check_writable_key(key)
+    _check_writable_key(key, reset=True)
     with file_lock(CONFIG_FILE.with_suffix(".lock")):
         saved = read_saved_config()
         if key in saved:
@@ -336,6 +354,8 @@ def describe_config(key: str) -> dict[str, Any]:
     effective = _effective_config(saved)
     if key == "profile" or key in _COMPLIANCE_PROFILES.get(effective["profile"], {}):
         origin = "profile"
+    elif key in _CREDENTIAL_ENV and os.environ.get(_CREDENTIAL_ENV[key]):
+        origin = "environment"
     elif key in saved:
         origin = "saved"
     elif key == "browser_mode" and saved.get("browser_headless") is True:
@@ -350,7 +370,7 @@ def describe_config(key: str) -> dict[str, Any]:
             if key in effective and (has_value or key not in SENSITIVE_KEYS)
             else "(unset)"
         ),
-        "configured": key in saved and saved[key] not in (None, ""),
+        "configured": has_value and (origin == "environment" or saved.get(key) not in (None, "")),
         "origin": origin,
         "has_value": has_value,
         "default": mask_config_value(key, DEFAULT_CONFIG.get(key)),

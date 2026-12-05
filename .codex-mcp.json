@@ -2,11 +2,27 @@
   "mcpServers": {
     "scansci-pdf": {
       "command": "python",
-      "args": ["scripts/run_scansci.py", "run"],
+      "args": [
+        "scripts/run_scansci.py",
+        "run"
+      ],
       "cwd": ".",
       "startup_timeout_sec": 300,
       "tool_timeout_sec": 600,
-      "env": {"PYTHONUTF8": "1"}
+      "env": {
+        "PYTHONUTF8": "1"
+      },
+      "env_vars": [
+        "SCANSCI_PDF_CORE_API_KEY",
+        "SCANSCI_PDF_OPENALEX_API_KEY",
+        "SCANSCI_PDF_SCIVERSE_API_KEY",
+        "SCANSCI_PDF_ELSEVIER_API_KEY",
+        "SCANSCI_PDF_ELSEVIER_INSTTOKEN",
+        "SCANSCI_PDF_SPRINGER_API_KEY",
+        "SCANSCI_PDF_ZOTERO_API_KEY",
+        "SCANSCI_PDF_CAMOFOX_API_KEY",
+        "SCANSCI_PDF_CAMOFOX_ACCESS_KEY"
+      ]
     }
   }
 }

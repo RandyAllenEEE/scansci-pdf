@@ -110,3 +110,19 @@ scansci-pdf get 10.1038/nature12373
 - [反爬与镜像维护手册](docs/PLAYBOOK.md)：维护者与高级用户参考。
 - [Issues](https://github.com/Rimagination/scansci-pdf/issues)：报告问题或提出需求。
 - 许可证：[MIT](LICENSE)。
+
+## Codex API 凭据
+
+需要配置某个提供方时，在 Codex 全局 `~/.codex/.env` 设置对应变量，然后完全退出并重启 Codex。可用字段：
+
+- `SCANSCI_PDF_CORE_API_KEY`
+- `SCANSCI_PDF_OPENALEX_API_KEY`
+- `SCANSCI_PDF_SCIVERSE_API_KEY`
+- `SCANSCI_PDF_ELSEVIER_API_KEY`
+- `SCANSCI_PDF_ELSEVIER_INSTTOKEN`
+- `SCANSCI_PDF_SPRINGER_API_KEY`
+- `SCANSCI_PDF_ZOTERO_API_KEY`
+- `SCANSCI_PDF_CAMOFOX_API_KEY`
+- `SCANSCI_PDF_CAMOFOX_ACCESS_KEY`
+
+环境变量优先于同名 JSON 设置，配置查询只显示脱敏值。机构登录仍通过插件的浏览器登录流程。

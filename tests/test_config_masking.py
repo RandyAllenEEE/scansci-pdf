@@ -73,3 +73,20 @@ def test_no_default_config_key_returns_a_credential_in_cleartext():
         if secret_name.search(key) and mask_config_value(key, "SENTINEL-VALUE") != "***"
     ]
     assert not leaked, f"credential-shaped config keys returned in cleartext: {leaked}"
+
+
+def test_environment_credential_is_masked_and_not_persisted(tmp_path, monkeypatch):
+    path = tmp_path / "config.json"
+    path.write_text('{"openalex_api_key": "legacy-value"}', encoding="utf-8")
+    monkeypatch.setattr(config_mod, "CONFIG_FILE", path)
+    monkeypatch.setenv("SCANSCI_PDF_OPENALEX_API_KEY", "ENV-SENTINEL")
+    assert config_mod.load_config()["openalex_api_key"] == "ENV-SENTINEL"
+    assert config_mod.describe_config("openalex_api_key")["origin"] == "environment"
+    assert get_config_safe()["openalex_api_key"] == "***"
+    with pytest.raises(ValueError, match="SCANSCI_PDF_OPENALEX_API_KEY"):
+        config_mod.update_config("openalex_api_key", "other")
+    config_mod.save_config({"batch_workers": 2})
+    assert "ENV-SENTINEL" not in path.read_text(encoding="utf-8")
+    config_mod.reset_config("openalex_api_key")
+    assert "openalex_api_key" not in config_mod.read_saved_config()
+    assert config_mod.load_config()["openalex_api_key"] == "ENV-SENTINEL"

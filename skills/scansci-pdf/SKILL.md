@@ -32,3 +32,5 @@ description: 使用 ScanSci PDF 检索学术文献、核对 DOI 或 arXiv 记录
 本地参考资料来自 [ScanSci PDF 上游提交 7be6a47](https://github.com/Rimagination/scansci-pdf/tree/7be6a47b82fdce6185ee1f092844138086470ed3)。
 
 配置与登录资料位于独立的用户数据目录，插件升级后继续读取。用 `scansci_pdf_config` 查询或保存设置，传 `value=""` 可显式留空字符串设置，传 `action="reset"` 可移除指定键的覆盖值。用 `scansci_pdf_channel_status` 查看机构通道的配置和本地会话状态，再用授权样本验证实际下载。此分支由 RandyAllenEEE 维护。 [源码仓库](https://github.com/RandyAllenEEE/scansci-pdf)
+
+若某个提供方提示缺少 API 凭据，按 [Codex API 凭据](../../README.md#codex-api-凭据) 在全局 `.env` 设置相应变量，并重启 Codex。
