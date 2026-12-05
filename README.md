@@ -126,3 +126,5 @@ scansci-pdf get 10.1038/nature12373
 - `SCANSCI_PDF_CAMOFOX_ACCESS_KEY`
 
 环境变量优先于同名 JSON 设置，配置查询只显示脱敏值。机构登录仍通过插件的浏览器登录流程。
+
+Codex 插件的依赖、浏览器资料和已存配置由启动器存放到 `$CODEX_HOME/plugins/data/scansci-pdf-scansci-pdf/`。其他宿主继续使用各自的入口。

@@ -13,6 +13,7 @@
         "PYTHONUTF8": "1"
       },
       "env_vars": [
+        "CODEX_HOME",
         "SCANSCI_PDF_CORE_API_KEY",
         "SCANSCI_PDF_OPENALEX_API_KEY",
         "SCANSCI_PDF_SCIVERSE_API_KEY",

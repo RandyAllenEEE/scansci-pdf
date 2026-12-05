@@ -24,8 +24,8 @@ PROCESS_OPTIONS = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "
 
 
 def runtime_root() -> Path:
-    codex = Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex")))
-    return codex / "mcp" / "scansci-pdf"
+    codex = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    return codex / "plugins" / "data" / "scansci-pdf-scansci-pdf"
 
 
 def source_fingerprint() -> tuple[str, str]:
